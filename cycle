@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -80,10 +81,11 @@ def require_harness_name():
     return name
 
 
-def print_harness_title():
+def harness_title_lines():
     name = harness_name()
-    print(f"개발자 {name} 하네스" if name else "하네스 이름 없음 (./init <이름>으로 정한다)")
-    print()
+    if not name:
+        return [paint("하네스 이름 없음 (./init <이름>으로 정한다)", "yellow"), ""]
+    return [paint(f"개발자 {name} 하네스", "bold"), ""]
 
 
 # ---------- record.md ----------
@@ -203,12 +205,62 @@ def session_state(entries):
 
 # ---------- 출력 ----------
 
+# 터미널 색. 출력이 터미널이 아니거나 NO_COLOR 환경 변수가 있으면 색을 넣지 않는다(https://no-color.org).
+IS_COLOR_ENABLED = sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
+STYLE_CODES = {"bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33", "blue": "34", "cyan": "36"}
+RESET = "\033[0m"
+ANSI_SEQUENCE = re.compile(r"\033\[[0-9;?]*[A-Za-z]")
+
+CYCLE_STATE_STYLES = {
+    "준비": ("dim",),
+    "작성 중": ("cyan",),
+    "검토 대기": ("blue",),
+    "사람 대기": ("yellow", "bold"),
+    "완료": ("green",),
+    "중지": ("red",),
+}
+
+# 세션 상태마다 앞에 붙이는 표시와 색. systemctl status의 ●처럼 한눈에 보이게 한다.
+SESSION_MARKS = {
+    "일하는 중": ("●", ("green",)),
+    "사람 차례": ("●", ("yellow",)),
+    "권한 대기": ("●", ("yellow", "bold")),
+    "입력 대기": ("●", ("yellow", "bold")),
+    "API 오류": ("●", ("red", "bold")),
+    "비정상 종료": ("✕", ("red", "bold")),
+    "세션 끝남": ("○", ("dim",)),
+    "알 수 없음": ("○", ("dim",)),
+    "기록 없음": ("○", ("dim",)),
+}
+
+FEEDBACK_LIMIT = 5
+# 일하는 중인데 도구 실행이 이만큼 없으면, 생각하거나 긴 글을 만드는 중일 수 있다고 덧붙인다.
+QUIET_HINT_AFTER_SECONDS = 60
+
+# --watch가 화면을 다시 그릴 때 쓰는 터미널 제어 문자.
+# 대체 화면(alternate screen)에 그려, 끝나면 원래 터미널 내용이 그대로 돌아오고 스크롤 기록이 쌓이지 않는다.
+ENTER_ALTERNATE_SCREEN = "\033[?1049h\033[?25l"
+LEAVE_ALTERNATE_SCREEN = "\033[?25h\033[?1049l"
+CURSOR_HOME = "\033[H"
+CLEAR_TO_LINE_END = "\033[K"
+CLEAR_TO_SCREEN_END = "\033[J"
+
+
+def paint(text, *styles):
+    if not IS_COLOR_ENABLED or not styles:
+        return text
+    return f"\033[{';'.join(STYLE_CODES[style] for style in styles)}m{text}{RESET}"
+
+
 def parse_time(value):
     return datetime.datetime.fromisoformat(value)
 
 
 def format_elapsed(seconds):
     minutes, seconds = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}시간 {minutes}분"
     return f"{minutes}분 {seconds}초" if minutes else f"{seconds}초"
 
 
@@ -220,11 +272,40 @@ def describe_position(position):
     if position.get("단계", "-") not in ("", "-"):
         parts.append(position["단계"])
     parts.append(f"{position.get('회차', '-')}회차 {position.get('버전', '-')}")
-    feedback = position.get("피드백", "")
-    counts = re.match(r"개발자 (\d+), 사람 (\d+)", feedback)
-    if counts:
-        parts.append(f"피드백 개발자 {counts.group(1)}/5, 사람 {counts.group(2)}/5")
     return " · ".join(parts)
+
+
+def paint_feedback_count(who, count):
+    """피드백 횟수. 상한에 가까우면 노랑, 상한이면 빨강."""
+    text = f"{who} {count}/{FEEDBACK_LIMIT}"
+    if count >= FEEDBACK_LIMIT:
+        return paint(text, "red", "bold")
+    if count == FEEDBACK_LIMIT - 1:
+        return paint(text, "yellow")
+    return text
+
+
+def describe_feedback(position):
+    """"개발자 1/5 · 사람 0/5". 피드백 기록이 없으면 빈 문자열."""
+    counts = re.match(r"개발자 (\d+), 사람 (\d+)", position.get("피드백", ""))
+    if not counts:
+        return ""
+    developer_count, human_count = int(counts.group(1)), int(counts.group(2))
+    return f"{paint_feedback_count('개발자', developer_count)} · {paint_feedback_count('사람', human_count)}"
+
+
+def paint_cycle_state(state):
+    return paint(state, *CYCLE_STATE_STYLES.get(state, ()))
+
+
+def session_mark(session):
+    mark, styles = SESSION_MARKS.get(session, ("○", ("dim",)))
+    return paint(mark, *styles)
+
+
+def paint_session(session):
+    _, styles = SESSION_MARKS.get(session, ("○", ("dim",)))
+    return paint(session, *styles)
 
 
 def first_requirement_line(name):
@@ -236,8 +317,9 @@ def first_requirement_line(name):
 
 
 def display_width(text):
-    """터미널에 보이는 폭. 한글처럼 두 칸을 차지하는 글자는 2로 센다."""
-    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+    """터미널에 보이는 폭. 한글처럼 두 칸을 차지하는 글자는 2로 세고, 색 코드는 세지 않는다."""
+    plain = ANSI_SEQUENCE.sub("", text)
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in plain)
 
 
 def pad(text, width):
@@ -245,60 +327,144 @@ def pad(text, width):
     return text + " " * max(width - display_width(text), 0)
 
 
-def print_list():
+def pad_left(text, width):
+    """보이는 폭이 width가 되도록 왼쪽을 공백으로 채운다."""
+    return " " * max(width - display_width(text), 0) + text
+
+
+def fit_to_width(line, width):
+    """보이는 폭이 width를 넘으면 잘라 끝에 …를 붙인다. 색 코드는 자르지 않고 둔다."""
+    if display_width(line) <= width:
+        return line
+    pieces = []
+    shown = 0
+    for token in re.split(f"({ANSI_SEQUENCE.pattern})", line):
+        if ANSI_SEQUENCE.fullmatch(token):
+            pieces.append(token)
+            continue
+        for character in token:
+            character_width = display_width(character)
+            if shown + character_width > width - 1:
+                return "".join(pieces) + "…" + (RESET if IS_COLOR_ENABLED else "")
+            pieces.append(character)
+            shown += character_width
+    return "".join(pieces)
+
+
+def list_lines():
     names = sorted(p.parent.name for p in CYCLES.glob("*/record.md")) if CYCLES.exists() else []
     if not names:
-        print("사이클이 없습니다. `./cycle start <이름>`으로 시작합니다.")
-        return
+        return ["사이클이 없습니다. `./cycle start <이름>`으로 시작합니다."]
     name_header = "이름"
-    width = max(display_width(n) for n in [name_header, *names]) + 2
-    print(pad(name_header, width) + pad("상태", 12) + pad("세션", 14) + "위치")
+    name_width = max(display_width(n) for n in [name_header, *names]) + 2
+    lines = [paint("  " + pad(name_header, name_width) + pad("상태", 12) + pad("세션", 14) + "위치", "dim")]
     for name in names:
         _, _, position = load_cycle(name)
         session, _ = session_state(read_activity(name))
-        print(pad(name, width) + pad(position.get("상태", "-"), 12) + pad(session, 14) + describe_position(position))
+        location = describe_position(position)
+        feedback = describe_feedback(position)
+        if location != "-" and feedback:
+            location += paint(" · 피드백 ", "dim") + feedback
+        lines.append(
+            session_mark(session) + " "
+            + pad(paint(name, "bold"), name_width)
+            + pad(paint_cycle_state(position.get("상태", "-")), 12)
+            + pad(paint_session(session), 14)
+            + location
+        )
+    return lines
 
 
-def print_detail(name):
+def describe_session_evidence(last):
+    """세션 상태를 판단한 근거. "프로세스 996003 · 02:20:13 기록"."""
+    if last is None or last.get("pid") is None:
+        return ""
+    return paint(f" · 프로세스 {last['pid']} · {parse_time(last['time']):%H:%M:%S} 기록", "dim")
+
+
+def detail_lines(name):
     _, options, position = load_cycle(name)
-    repo = options.get("대상 저장소", UNSET)
-    branch = options.get("브랜치", UNSET)
-    print(f"사이클    {name}")
-    print(f"요구사항  {first_requirement_line(name)}")
-    print(f"대상      {repo} ({branch})")
-    print(f"검토      설계 {options.get('설계 검토', '-')} · 결과 {options.get('결과 검토', '-')}")
-    print(f"위치      {describe_position(position)}")
-    print(f"상태      {position.get('상태', '-')}")
-
     entries = read_activity(name)
     now = datetime.datetime.now()
     session, last = session_state(entries)
-    if last is None or last.get("pid") is None:
-        print(f"세션      {session}")
-    else:
-        print(f"세션      {session} (프로세스 {last['pid']}, {parse_time(last['time']):%H:%M:%S} 기록 기준)")
+    label_width = display_width("피드백")
+
+    def field(label, value):
+        return "  " + paint(pad_left(label, label_width), "dim") + "  " + value
+
+    lines = [
+        session_mark(session) + " " + paint(name, "bold"),
+        "  " + first_requirement_line(name),
+        "",
+        field("상태", paint_cycle_state(position.get("상태", "-"))),
+        field("세션", paint_session(session) + describe_session_evidence(last)),
+        field("위치", describe_position(position)),
+    ]
+    feedback = describe_feedback(position)
+    if feedback:
+        lines.append(field("피드백", feedback))
+    lines += [
+        field("대상", f"{options.get('대상 저장소', UNSET)} ({options.get('브랜치', UNSET)})"),
+        field("검토", f"설계 {options.get('설계 검토', '-')} · 결과 {options.get('결과 검토', '-')}"),
+        "",
+        paint("실행 중인 에이전트", "bold"),
+    ]
+
     agents = running_agents(entries)
-    print()
-    print("실행 중인 에이전트")
     if agents:
         for agent in agents:
             started = parse_time(agent["time"])
-            print(f"  {agent['agent']}  {started:%H:%M}부터 ({format_elapsed((now - started).total_seconds())})")
+            elapsed = format_elapsed((now - started).total_seconds())
+            lines.append(f"  {paint('●', 'green')} {paint(agent['agent'], 'cyan')}  " + paint(f"{started:%H:%M}부터 · {elapsed}", "dim"))
     else:
-        print("  없음")
+        lines.append(paint("  없음", "dim"))
 
     focus = agents[-1] if agents else None
     actions = recent_actions(entries, focus["agent_id"] if focus else None)
-    print()
-    print(f"최근 행동 ({focus['agent'] if focus else '개발자'})")
+    lines += ["", paint(f"최근 도구 실행 ({focus['agent'] if focus else '개발자'})", "bold")]
     if actions:
         for action in actions:
-            print(f"  {parse_time(action['time']):%H:%M:%S}  {action['tool']:<6} {action['target']}")
+            action_time = f"{parse_time(action['time']):%H:%M:%S}"
+            lines.append(f"  {paint(action_time, 'dim')}  {paint(pad(action['tool'], 6), 'cyan')} {action['target']}")
     else:
-        print("  기록 없음")
-    if entries:
-        idle = (now - parse_time(entries[-1]["time"])).total_seconds()
-        print(f"\n마지막 기록: {format_elapsed(idle)} 전")
+        lines.append(paint("  기록 없음", "dim"))
+
+    tool_entries = [e for e in entries if e["event"] == "tool"]
+    if tool_entries:
+        quiet_seconds = (now - parse_time(tool_entries[-1]["time"])).total_seconds()
+        footer = f"마지막 도구 실행 {format_elapsed(quiet_seconds)} 전"
+        if session == "일하는 중" and quiet_seconds >= QUIET_HINT_AFTER_SECONDS:
+            footer += " · 생각하거나 긴 글을 만드는 동안에는 도구 실행이 몇 분씩 없을 수 있습니다"
+        lines += ["", paint(footer, "dim")]
+    return lines
+
+
+def print_lines(lines):
+    print("\n".join(lines))
+
+
+def watch(build_lines):
+    """build_lines()가 만든 화면을 WATCH_INTERVAL_SECONDS마다 제자리에 다시 그린다. Ctrl+C로 끝낸다."""
+    # SIGINT가 무시된 채 실행되어도(셸의 백그라운드 실행 등) Ctrl+C로 끝나고, 어느 신호로 끝나든 화면을 되돌린다.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    sys.stdout.write(ENTER_ALTERNATE_SCREEN)
+    try:
+        while True:
+            width, height = shutil.get_terminal_size()
+            footer = paint(f"{WATCH_INTERVAL_SECONDS}초마다 새로 고침 · {datetime.datetime.now():%H:%M:%S} · 끝내려면 Ctrl+C", "dim")
+            body_height = height - 2
+            lines = [*build_lines()[:body_height], "", footer]
+            visible_lines = [fit_to_width(line, width) + CLEAR_TO_LINE_END for line in lines]
+            # 마지막 줄 뒤에 줄바꿈을 넣지 않는다. 화면이 꽉 찼을 때 한 줄 밀려 올라가지 않게 한다.
+            sys.stdout.write(CURSOR_HOME + "\n".join(visible_lines) + CLEAR_TO_SCREEN_END)
+            sys.stdout.flush()
+            time.sleep(WATCH_INTERVAL_SECONDS)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sys.stdout.write(LEAVE_ALTERNATE_SCREEN)
+        sys.stdout.flush()
 
 
 # ---------- 명령 ----------
@@ -379,24 +545,17 @@ def command_start(args):
 
 
 def command_status(args):
-    if not args.name:
-        print_harness_title()
-        print_list()
-        return
-    load_cycle(args.name)
-    if not args.watch:
-        print_harness_title()
-        print_detail(args.name)
-        return
-    try:
-        while True:
-            print("\033[2J\033[H", end="")
-            print_harness_title()
-            print_detail(args.name)
-            print(f"\n{WATCH_INTERVAL_SECONDS}초마다 새로 고침. 끝내려면 Ctrl+C")
-            time.sleep(WATCH_INTERVAL_SECONDS)
-    except KeyboardInterrupt:
-        print()
+    if args.name:
+        load_cycle(args.name)
+
+    def build_lines():
+        body = detail_lines(args.name) if args.name else list_lines()
+        return [*harness_title_lines(), *body]
+
+    if args.watch and sys.stdout.isatty():
+        watch(build_lines)
+    else:
+        print_lines(build_lines())
 
 
 def ask_yes(question):
@@ -429,7 +588,7 @@ def save_stop_patch(repo, base, patch_path):
 def command_stop(args):
     name = args.name
     text, options, position = load_cycle(name)
-    print_detail(name)
+    print_lines(detail_lines(name))
     print()
     if position.get("상태") in FINISHED_STATES:
         sys.exit(f"이미 {position['상태']}된 사이클입니다.")
@@ -509,7 +668,7 @@ def main():
 
     status = commands.add_parser("status", help="사이클 상태를 본다")
     status.add_argument("name", nargs="?", help="사이클 이름. 없으면 전체 목록")
-    status.add_argument("--watch", action="store_true", help="2초마다 새로 고침")
+    status.add_argument("--watch", action="store_true", help="2초마다 화면을 제자리에서 새로 그린다. Ctrl+C로 끝낸다")
     status.set_defaults(handler=command_status)
 
     stop = commands.add_parser("stop", help="사이클을 중지한다")
