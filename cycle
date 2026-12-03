@@ -31,6 +31,14 @@ UNSET = "(미정)"
 RECENT_ACTION_COUNT = 3
 WATCH_INTERVAL_SECONDS = 2
 
+# 사람을 기다린다는 뜻의 Notification 종류와 status에 보여 줄 세션 상태.
+# 그 밖의 알림(auth_success 등)은 세션 상태를 바꾸지 않는다.
+WAITING_NOTIFICATIONS = {
+    "permission_prompt": "권한 대기",
+    "idle_prompt": "입력 대기",
+    "elicitation_dialog": "입력 대기",
+}
+
 
 # ---------- 하네스 이름 ----------
 
@@ -151,6 +159,48 @@ def recent_actions(entries, agent_id):
     return tools[-RECENT_ACTION_COUNT:]
 
 
+def is_claude_running(pid):
+    """pid의 프로세스가 살아 있고 Claude Code이면 참. /proc이 없는 운영체제에서는 살아 있는지만 본다."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    command_file = Path(f"/proc/{pid}/comm")
+    if command_file.exists():
+        return "claude" in command_file.read_text()
+    return True
+
+
+def session_state(entries):
+    """activity.log의 마지막 기록으로 판단한 세션 상태와, 그 기록. 기록이 없으면 ("기록 없음", None).
+
+    모델이 생각하거나 긴 글을 만드는 동안에는 기록이 몇 분씩 없을 수 있어, 기록 사이의 시간으로는 판단하지 않는다.
+    """
+    meaningful = [
+        e for e in entries
+        if e["event"] != "notification" or e.get("detail") in WAITING_NOTIFICATIONS
+    ]
+    if not meaningful:
+        return "기록 없음", None
+    last = meaningful[-1]
+    if last["event"] == "session_end":
+        return "세션 끝남", last
+    pid = last.get("pid")
+    if pid is None:
+        return "알 수 없음", last
+    if not is_claude_running(pid):
+        return "비정상 종료", last
+    if last["event"] == "turn_end":
+        return "사람 차례", last
+    if last["event"] == "notification":
+        return WAITING_NOTIFICATIONS[last["detail"]], last
+    if last["event"] == "turn_error":
+        return "API 오류", last
+    return "일하는 중", last
+
+
 # ---------- 출력 ----------
 
 def parse_time(value):
@@ -185,10 +235,14 @@ def first_requirement_line(name):
     return match.group(1).strip() if match else "-"
 
 
+def display_width(text):
+    """터미널에 보이는 폭. 한글처럼 두 칸을 차지하는 글자는 2로 센다."""
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
 def pad(text, width):
-    """한글처럼 두 칸을 차지하는 글자를 고려해 오른쪽을 공백으로 채운다."""
-    shown = sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
-    return text + " " * max(width - shown, 0)
+    """보이는 폭이 width가 되도록 오른쪽을 공백으로 채운다."""
+    return text + " " * max(width - display_width(text), 0)
 
 
 def print_list():
@@ -196,11 +250,13 @@ def print_list():
     if not names:
         print("사이클이 없습니다. `./cycle start <이름>`으로 시작합니다.")
         return
-    width = max(len(n) for n in names) + 2
-    print(pad("이름", width) + pad("상태", 12) + "위치")
+    name_header = "이름"
+    width = max(display_width(n) for n in [name_header, *names]) + 2
+    print(pad(name_header, width) + pad("상태", 12) + pad("세션", 14) + "위치")
     for name in names:
         _, _, position = load_cycle(name)
-        print(pad(name, width) + pad(position.get("상태", "-"), 12) + describe_position(position))
+        session, _ = session_state(read_activity(name))
+        print(pad(name, width) + pad(position.get("상태", "-"), 12) + pad(session, 14) + describe_position(position))
 
 
 def print_detail(name):
@@ -216,6 +272,11 @@ def print_detail(name):
 
     entries = read_activity(name)
     now = datetime.datetime.now()
+    session, last = session_state(entries)
+    if last is None or last.get("pid") is None:
+        print(f"세션      {session}")
+    else:
+        print(f"세션      {session} (프로세스 {last['pid']}, {parse_time(last['time']):%H:%M:%S} 기록 기준)")
     agents = running_agents(entries)
     print()
     print("실행 중인 에이전트")

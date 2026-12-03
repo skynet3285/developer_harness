@@ -2,16 +2,26 @@
 """작업 사이클 훅.
 
 하는 일
-    Claude Code 세션이 사이클을 진행하는 동안, 그 사이클의 activity.log에 활동(도구 호출, 에이전트 시작과 끝)을
-    남긴다. ./cycle status는 이 기록을 읽어 보여 준다. 사이클이 중지되면 그 세션의 도구 실행을 막아 멈추게 한다.
-    사이클을 진행하지 않는 세션에서는 아무것도 하지 않는다.
+    Claude Code 세션이 사이클을 진행하는 동안, 그 사이클의 activity.log에 활동(세션과 턴의 시작과 끝, 도구 호출,
+    에이전트 시작과 끝)을 남긴다. ./cycle status는 이 기록을 읽어 보여 준다. 사이클이 중지되면 그 세션의 도구
+    실행을 막아 멈추게 한다. 사이클을 진행하지 않는 세션에서는 아무것도 하지 않는다.
 
 언제 실행되나
     .claude/settings.json에 등록되어 있어, Claude Code가 아래 때마다 이 스크립트를 실행한다.
+    - 세션이 열릴 때(SessionStart), 닫힐 때(SessionEnd): 세션의 시작과 끝을 기록한다.
+    - 사람이 메시지를 입력할 때(UserPromptSubmit): 아래 "경우 2"의 연결을 풀고, 턴의 시작을 기록한다.
     - 도구를 실행하기 직전(PreToolUse): 사이클이 중지되었으면 막고, 아니면 도구 호출을 기록한다.
     - Bash 명령을 실행한 직후(PostToolUse): 아래 "경우 2"의 연결을 만든다.
     - 서브에이전트가 시작하고 끝날 때(SubagentStart, SubagentStop): 실행 중인 에이전트를 기록한다.
-    - 사람이 메시지를 입력할 때(UserPromptSubmit): 아래 "경우 2"의 연결을 푼다.
+    - 개발자가 답을 마쳤을 때(Stop), API 오류로 턴이 끝났을 때(StopFailure): 턴의 끝을 기록한다.
+    - 사람을 기다린다는 알림이 뜰 때(Notification): 권한 확인이나 입력을 기다린다고 기록한다.
+
+세션이 살아 있는지 아는 법
+    모델이 생각하거나 긴 글을 만드는 동안에는 훅이 실행되지 않아, 기록이 몇 분씩 없을 수 있다.
+    그래서 기록 사이의 시간으로 판단하지 않고, 마지막 기록이 무엇인지로 판단한다.
+    턴의 시작이나 도구 호출 뒤에 기록이 없으면 일하는 중이고, 턴의 끝이나 알림 뒤에 없으면 사람 차례다.
+    기록마다 Claude Code 프로세스의 ID(pid)를 함께 남긴다. 세션 끝 기록 없이 그 프로세스가 사라졌으면
+    비정상 종료다. SIGTERM, SIGINT, SIGHUP으로 끝나면 SessionEnd가 실행되고, SIGKILL로 끝나면 실행되지 않는다.
 
 이 세션이 어느 사이클을 진행하는지 아는 법
     사이클을 시작한 방법에 따라 두 경우가 있다.
@@ -45,6 +55,22 @@ TARGET_MAX_LENGTH = 100
 ALWAYS_ALLOWED_TOOLS = ("SubagentHandback",)
 
 FINISHED_STATES = ("완료", "중지")
+
+# Claude Code 훅 이벤트와 activity.log에 남기는 이름. PreToolUse(event: tool)는 main()에서 따로 처리한다.
+EVENT_NAMES = {
+    "SessionStart": "session_start",
+    "SessionEnd": "session_end",
+    "UserPromptSubmit": "turn_start",
+    "Stop": "turn_end",
+    "StopFailure": "turn_error",
+    "Notification": "notification",
+    "SubagentStart": "agent_start",
+    "SubagentStop": "agent_stop",
+}
+
+# 이벤트의 종류를 알려 주는 훅 입력 필드. 있으면 activity.log의 detail에 남긴다.
+# SessionStart의 source(startup, resume…), SessionEnd의 reason(other, clear…), Notification의 notification_type
+DETAIL_FIELDS = ("source", "reason", "notification_type")
 
 # "경우 2"의 연결을 만드는 명령: ./cycle start <이름> --here, ./cycle resume <이름> --here
 # 명령의 첫 줄이 ./cycle로 시작할 때만 인정한다. 앞에 "cd <경로> &&"는 붙어 있어도 된다.
@@ -107,9 +133,18 @@ def current_cycle(cycles, session_id):
     return bound[0] if bound else None
 
 
+def claude_pid():
+    """이 훅을 실행한 Claude Code 프로세스의 ID."""
+    # CLAUDE_PID는 공식 문서에 없지만 Claude Code가 훅에 넘기는 환경 변수다(2.1.335에서 확인).
+    # 없으면 부모 프로세스를 쓴다. 훅은 Claude Code가 직접 실행한다.
+    return int(os.environ.get("CLAUDE_PID") or os.getppid())
+
+
 def log(folder, data, **fields):
     entry = {
         "time": datetime.datetime.now().isoformat(timespec="seconds"),
+        "session_id": data.get("session_id"),
+        "pid": claude_pid(),
         "agent_id": data.get("agent_id"),
         "agent": data.get("agent_type") or "개발자",
         **fields,
@@ -147,8 +182,7 @@ def main():
 
     if event == "UserPromptSubmit":
         release_finished(cycles, data)
-        return 0
-    if event == "PostToolUse":
+    elif event == "PostToolUse":
         if tool == "Bash":
             bind_if_here_command(cycles, data)
         return 0
@@ -167,10 +201,9 @@ def main():
             return 2
         target = summarize(tool, data.get("tool_input"), harness)
         log(folder, data, event="tool", tool=tool, target=target[:TARGET_MAX_LENGTH])
-    elif event == "SubagentStart":
-        log(folder, data, event="agent_start")
-    elif event == "SubagentStop":
-        log(folder, data, event="agent_stop")
+    elif event in EVENT_NAMES:
+        detail = next((data[field] for field in DETAIL_FIELDS if data.get(field)), None)
+        log(folder, data, event=EVENT_NAMES[event], detail=detail)
     return 0
 
 
