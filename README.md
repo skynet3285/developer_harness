@@ -119,10 +119,12 @@ git clone <하네스 저장소> ~/harness/otter   && cd ~/harness/otter   && ./i
 ```
 개발자 펭귄 하네스
 
-  이름                      상태        세션          위치
-● coupon-fixed-discount     작성 중     일하는 중     실행 작업 · 구현 · 1회차 v2 · 피드백 개발자 1/5 · 사람 0/5
-○ fix-order-total-rounding  완료        세션 끝남     실행 작업 · 구현 · 1회차 v1 · 피드백 개발자 0/5 · 사람 0/5
+  이름                      시작              상태        세션          위치
+● coupon-fixed-discount     2026-12-03 10:21  작성 중     일하는 중     실행 작업 · 구현 · 1회차 v2 · 피드백 개발자 1/5 · 사람 0/5
+○ fix-order-total-rounding  2026-12-02 15:40  완료        세션 끝남     실행 작업 · 구현 · 1회차 v1 · 피드백 개발자 0/5 · 사람 0/5
 ```
+
+목록은 시작 시각이 최근인 사이클부터 보입니다. 시작 시각은 `record.md` 이력의 첫 줄(`./cycle start`)의 시각입니다.
 
 사이클 하나:
 
