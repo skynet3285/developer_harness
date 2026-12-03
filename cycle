@@ -492,7 +492,7 @@ def launch_claude(name):
         sys.exit("claude 명령을 찾을 수 없습니다.")
     session_name = f"개발자 {require_harness_name()} · {name}"
     os.chdir(HARNESS)
-    env = dict(os.environ, CYCLE_NAME=name)
+    env = dict(os.environ, CYCLE_NAME=name, CYCLE_HARNESS=str(HARNESS))
     os.execvpe("claude", ["claude", "--name", session_name, f"/cycle cycles/{name}"], env)
 
 

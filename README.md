@@ -248,7 +248,7 @@ Claude Code를 열고 `/cycle cycles/<이름>`을 넘깁니다. 개발자는 `re
 | 하는 쪽 | 하는 일 |
 |---|---|
 | `./cycle` (프로그램) | 이름 검사, 사이클 폴더와 `brief.md`, `record.md` 만들기, 상태 출력, 중지 확인과 처리, Claude Code 실행 |
-| 훅 `.claude/hooks/` (프로그램) | 세션과 사이클 연결(`CYCLE_NAME` 환경 변수 또는 `--here`로 남긴 `cycles/<이름>/session`), 세션과 턴의 시작과 끝, 실행 중인 에이전트, 도구 호출, 사람 대기 알림을 `activity.log`에 기록(1 MiB를 넘으면 `activity.log.1`~`.3`으로 돌림), 중지된 사이클의 도구 호출 막기 |
+| 훅 `.claude/hooks/` (프로그램) | 세션과 사이클 연결(`CYCLE_NAME`, `CYCLE_HARNESS` 환경 변수 또는 `--here`로 남긴 `cycles/<이름>/session`), 세션과 턴의 시작과 끝, 실행 중인 에이전트, 도구 호출, 사람 대기 알림을 `activity.log`에 기록(1 MiB를 넘으면 `activity.log.1`~`.3`으로 돌림), 중지된 사이클의 도구 호출 막기 |
 | 개발자 (모델) | 요구사항 해석, 설계 에이전트와 실행 에이전트에게 맡기기, 검토 모드에 따른 검토, 커밋 |
 | 설계 에이전트, 실행 에이전트 (모델) | 작업 설계안 쓰기, 구현 계획과 구현. 설계 에이전트는 `claude-opus-5-5`, 실행 에이전트는 `claude-sonnet-5-5`로 돈다. 정의 파일의 `model:` 줄에서 바꾼다(`docs/모델과 토큰 사용.md`) |
 

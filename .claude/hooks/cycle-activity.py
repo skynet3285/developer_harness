@@ -19,8 +19,9 @@
 지금 하는 일과 보고
     모델이 이미 쓰는 글을 받아 적어, 토큰을 더 쓰지 않고 진행을 보여 준다.
     - 도구 설명: Bash와 Agent 도구를 부를 때 모델이 쓰는 description. 도구 호출 기록의 description에 남긴다.
-    - 보고: 개발자가 턴을 마칠 때의 마지막 메시지(Stop의 last_assistant_message)와, 에이전트가 결과를 돌려줄 때의
-      메시지(SubagentHandback 도구의 message). report 기록으로 남긴다.
+    - 보고: 개발자가 턴을 마칠 때(Stop)와 에이전트가 끝날 때(SubagentStop)의 마지막 메시지(last_assistant_message).
+      turn_end, agent_stop 기록의 report에 남긴다. 에이전트가 SubagentHandback 도구로 결과를 돌려주는 경우에는
+      그 도구의 message를 report 기록으로 남긴다.
 
 세션이 살아 있는지 아는 법
     모델이 생각하거나 긴 글을 만드는 동안에는 훅이 실행되지 않아, 기록이 몇 분씩 없을 수 있다.
@@ -38,8 +39,11 @@ activity.log가 커지면
     사이클을 시작한 방법에 따라 두 경우가 있다.
 
     경우 1. 사람이 터미널에서 ./cycle start <이름> 또는 ./cycle resume <이름>을 실행했다.
-        ./cycle이 Claude Code를 새로 열면서 환경 변수 CYCLE_NAME=<이름>을 넘긴다.
+        ./cycle이 Claude Code를 새로 열면서 환경 변수 CYCLE_NAME=<이름>과 CYCLE_HARNESS=<하네스 경로>를 넘긴다.
         이 세션에서 실행되는 훅은 모두 이 값을 받으므로, CYCLE_NAME이 곧 사이클 이름이다.
+        환경 변수는 자식 프로세스에 그대로 전해진다. 그래서 이 세션에서 다른 하네스의 Claude Code를 띄우면
+        그 세션도 CYCLE_NAME을 받는다. CYCLE_HARNESS가 이 훅의 하네스와 다르면 CYCLE_NAME을 무시해,
+        다른 하네스의 같은 이름 사이클에 기록하지 않는다. CYCLE_HARNESS가 없으면 이 하네스의 사이클로 본다.
 
     경우 2. 이미 열려 있는 Claude Code 세션에서 대화로 사이클을 시작했다.
         개발자가 cycle-control 스킬에 따라 ./cycle start <이름> --here를 실행한다(이어 갈 때는 resume).
@@ -152,9 +156,17 @@ def bound_cycles(cycles, session_id):
     return [f.parent for f in sorted(bound, key=lambda f: f.stat().st_mtime, reverse=True)]
 
 
+def cycle_name_from_env(harness):
+    """"경우 1"의 사이클 이름. CYCLE_HARNESS가 다른 하네스를 가리키면 None."""
+    owner = os.environ.get("CYCLE_HARNESS")
+    if owner and Path(owner).resolve() != harness:
+        return None
+    return os.environ.get("CYCLE_NAME") or None
+
+
 def current_cycle(cycles, session_id):
     """이 세션이 진행 중인 사이클 폴더. "경우 1"(CYCLE_NAME)을 먼저 보고, 없으면 "경우 2"(session 파일)를 본다. 없으면 None."""
-    name = os.environ.get("CYCLE_NAME")
+    name = cycle_name_from_env(cycles.parent)
     if name:
         folder = cycles / name
         return folder if folder.is_dir() else None
@@ -233,7 +245,7 @@ def bind_if_here_command(cycles, data):
 
 def release_finished(cycles, data):
     """사람이 새 메시지를 입력했을 때, 이 세션과 연결된 사이클 중 끝났거나 중지된 것의 session 파일을 지운다."""
-    if os.environ.get("CYCLE_NAME") or str(data.get("prompt", "")).startswith(SYSTEM_PROMPT_PREFIXES):
+    if cycle_name_from_env(cycles.parent) or str(data.get("prompt", "")).startswith(SYSTEM_PROMPT_PREFIXES):
         return
     for folder in bound_cycles(cycles, data.get("session_id")):
         if cycle_state(folder) in FINISHED_STATES:
