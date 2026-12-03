@@ -20,12 +20,17 @@ from pathlib import Path
 
 HARNESS = Path(__file__).resolve().parent
 CYCLES = HARNESS / "cycles"
-NAME_FILE = HARNESS / "harness.local.md"
+CONFIG_FILE = HARNESS / "harness.local.json"
 
 NAME_PATTERN = re.compile(r"^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$")
 NAME_MAX_LENGTH = 50
+# 사이클 폴더 이름은 "<시작 시각>_<이름>"이다. 예: 2026-12-03-0527_uninstall
+FOLDER_TIME_FORMAT = "%Y-%m-%d-%H%M"
+FOLDER_NAME_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{4}_(.+)$")
 REVIEW_MODES = {"auto": "자동", "semi": "반자동", "manual": "수동"}
-# 검토 모드의 기본값. ./cycle start에 인자가 없고 harness.local.md의 "설정"에도 없을 때 쓴다.
+# 검토 모드의 기본값. ./cycle start에 인자가 없고 harness.local.json에도 없을 때 쓴다.
+# harness.local.json의 검토 모드 키. 값은 REVIEW_MODES의 키(auto, semi, manual)다.
+CONFIG_REVIEW_KEYS = {"설계 검토": "design_review", "결과 검토": "result_review"}
 DEFAULT_REVIEW_MODES = {"설계 검토": "semi", "결과 검토": "semi"}
 FINISHED_STATES = ("완료", "중지")
 UNSET = "(미정)"
@@ -43,25 +48,29 @@ WAITING_NOTIFICATIONS = {
 
 # ---------- 하네스 이름 ----------
 
+def load_harness_config():
+    """./init이 만든 harness.local.json. 예: {"name": "펭귄", "design_review": "auto"}. 파일이 없으면 {}."""
+    if not CONFIG_FILE.exists():
+        return {}
+    try:
+        return json.loads(CONFIG_FILE.read_text())
+    except json.JSONDecodeError as error:
+        sys.exit(f"{CONFIG_FILE.name}을 읽지 못했습니다: {error}. ./init으로 다시 만듭니다.")
+
+
 def harness_name():
-    """./init이 harness.local.md에 적은 이름. 설정 전이면 None."""
-    if not NAME_FILE.exists():
-        return None
-    match = re.search(r"^- 이름: (.+)$", NAME_FILE.read_text(), re.M)
-    return match.group(1).strip() if match else None
+    """harness.local.json의 name. 설정 전이면 None."""
+    return load_harness_config().get("name") or None
 
 
 def harness_settings():
-    """harness.local.md의 "## 설정"에 사람이 정한 값. {"설계 검토": "auto", ...}. 정하지 않은 항목은 없다."""
-    if not NAME_FILE.exists():
-        return {}
-    section = re.search(r"^## 설정\n(.*?)(?=^## |\Z)", NAME_FILE.read_text(), re.M | re.S)
-    codes = {korean: code for code, korean in REVIEW_MODES.items()}
-    settings = {}
-    for key, value in re.findall(r"^- (설계 검토|결과 검토): (\S+)$", section.group(1) if section else "", re.M):
-        if value in codes:
-            settings[key] = codes[value]
-    return settings
+    """harness.local.json에 사람이 정한 검토 모드. {"설계 검토": "auto", ...}. 정하지 않은 항목은 없다."""
+    config = load_harness_config()
+    return {
+        key: config[config_key]
+        for key, config_key in CONFIG_REVIEW_KEYS.items()
+        if config.get(config_key) in REVIEW_MODES
+    }
 
 
 def resolve_review_mode(key, given):

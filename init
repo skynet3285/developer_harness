@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""하네스 초기 설정: 이 하네스의 이름과 설정을 harness.local.md에 적고, 필요한 프로그램과 폴더를 준비한다.
+"""하네스 초기 설정: 이 하네스의 이름과 설정을 harness.local.json에 적고, 필요한 프로그램과 폴더를 준비한다.
 
 사용법은 README.md의 "준비" 절에 있다.
 """
 
 import argparse
 import importlib.machinery
+import json
 import importlib.util
 import re
 import shutil
@@ -14,7 +15,6 @@ import sys
 from pathlib import Path
 
 HARNESS = Path(__file__).resolve().parent
-NAME_FILE = HARNESS / "harness.local.md"
 NAME_MAX_LENGTH = 20
 NAME_FORBIDDEN = re.compile(r"[/\\`\n\r\t]")
 RESET_VALUE = "default"
@@ -40,23 +40,17 @@ def load_cycle_module():
 
 
 CYCLE = load_cycle_module()
-SETTING_OPTIONS = {"설계 검토": "design_review", "결과 검토": "result_review"}
+# 검토 모드 설정의 키는 ./init의 옵션 이름(--design-review)과 harness.local.json의 키가 같다.
+SETTING_OPTIONS = CYCLE.CONFIG_REVIEW_KEYS
 
 
-def write_file(name, settings):
-    lines = [f"- {key}: {CYCLE.REVIEW_MODES[settings[key]]}" for key in SETTING_OPTIONS if key in settings]
-    NAME_FILE.write_text(
-        "# 이 하네스의 이름과 설정\n\n"
-        "`./init`이 만든 파일입니다. 바꾸려면 `./init`을 다시 실행합니다(`README.md`의 \"준비\").\n\n"
-        f"- 이름: {name}\n"
-        f"- 하네스: 개발자 {name} 하네스\n"
-        f"- 개발자: 개발자 {name}\n\n"
-        "## 설정\n\n"
-        "여기 없는 항목은 `./cycle`에 정해진 기본값을 씁니다.\n\n"
-        + ("\n".join(lines) + "\n" if lines else "(사람이 정한 설정 없음)\n")
-        + "\n새 사이클의 검토 모드는 `./cycle start`가 이 설정으로 정해 그 사이클의 `record.md`에 적습니다. "
-        "진행 중인 사이클은 자기 `record.md`를 따릅니다.\n"
-    )
+def write_config(name, settings):
+    """harness.local.json을 쓴다. 정하지 않은 검토 모드는 키를 넣지 않는다."""
+    config = {"name": name}
+    for key, config_key in SETTING_OPTIONS.items():
+        if key in settings:
+            config[config_key] = settings[key]
+    CYCLE.CONFIG_FILE.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n")
 
 
 def validate(name):
@@ -119,12 +113,12 @@ def main():
             settings.pop(key, None)
         elif value:
             settings[key] = value
-    write_file(name, settings)
+    write_config(name, settings)
     for folder in ("cycles", "workspace"):
         (HARNESS / folder).mkdir(exist_ok=True)
 
     print(f"이 하네스: 개발자 {name} 하네스")
-    print(f"  {NAME_FILE.relative_to(HARNESS)}에 적었습니다. git은 이 파일을 추적하지 않습니다.\n")
+    print(f"  {CYCLE.CONFIG_FILE.relative_to(HARNESS)}에 적었습니다. git은 이 파일을 추적하지 않습니다.\n")
     print("새 사이클의 검토 모드")
     for key in SETTING_OPTIONS:
         if key in settings:
