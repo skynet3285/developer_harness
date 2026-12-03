@@ -375,6 +375,15 @@ def list_lines():
     return lines
 
 
+def describe_action(action):
+    """도구 호출 한 줄. 모델이 쓴 도구 설명이 있으면 앞에 두고, 명령이나 파일은 흐리게 덧붙인다."""
+    description = action.get("description")
+    target = action.get("target", "")
+    if not description or description in target:
+        return target
+    return description + paint(f" · {target}", "dim") if target else description
+
+
 def describe_session_evidence(last):
     """세션 상태를 판단한 근거. "프로세스 996003 · 02:20:13 기록"."""
     if last is None or last.get("pid") is None:
@@ -425,9 +434,18 @@ def detail_lines(name):
     if actions:
         for action in actions:
             action_time = f"{parse_time(action['time']):%H:%M:%S}"
-            lines.append(f"  {paint(action_time, 'dim')}  {paint(pad(action['tool'], 6), 'cyan')} {action['target']}")
+            lines.append(f"  {paint(action_time, 'dim')}  {paint(pad(action['tool'], 6), 'cyan')} {describe_action(action)}")
     else:
         lines.append(paint("  기록 없음", "dim"))
+
+    reports = [e for e in entries if e.get("report")]
+    if reports:
+        last_report = reports[-1]
+        lines += [
+            "",
+            paint("마지막 보고", "bold") + paint(f" ({last_report['agent']} · {parse_time(last_report['time']):%H:%M:%S})", "dim"),
+            "  " + last_report["report"],
+        ]
 
     tool_entries = [e for e in entries if e["event"] == "tool"]
     if tool_entries:

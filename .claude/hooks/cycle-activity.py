@@ -16,12 +16,23 @@
     - 개발자가 답을 마쳤을 때(Stop), API 오류로 턴이 끝났을 때(StopFailure): 턴의 끝을 기록한다.
     - 사람을 기다린다는 알림이 뜰 때(Notification): 권한 확인이나 입력을 기다린다고 기록한다.
 
+지금 하는 일과 보고
+    모델이 이미 쓰는 글을 받아 적어, 토큰을 더 쓰지 않고 진행을 보여 준다.
+    - 도구 설명: Bash와 Agent 도구를 부를 때 모델이 쓰는 description. 도구 호출 기록의 description에 남긴다.
+    - 보고: 개발자가 턴을 마칠 때의 마지막 메시지(Stop의 last_assistant_message)와, 에이전트가 결과를 돌려줄 때의
+      메시지(SubagentHandback 도구의 message). report 기록으로 남긴다.
+
 세션이 살아 있는지 아는 법
     모델이 생각하거나 긴 글을 만드는 동안에는 훅이 실행되지 않아, 기록이 몇 분씩 없을 수 있다.
     그래서 기록 사이의 시간으로 판단하지 않고, 마지막 기록이 무엇인지로 판단한다.
     턴의 시작이나 도구 호출 뒤에 기록이 없으면 일하는 중이고, 턴의 끝이나 알림 뒤에 없으면 사람 차례다.
     기록마다 Claude Code 프로세스의 ID(pid)를 함께 남긴다. 세션 끝 기록 없이 그 프로세스가 사라졌으면
     비정상 종료다. SIGTERM, SIGINT, SIGHUP으로 끝나면 SessionEnd가 실행되고, SIGKILL로 끝나면 실행되지 않는다.
+
+activity.log가 커지면
+    logrotate처럼 돌린다. MAX_LOG_BYTES를 넘으면 activity.log → activity.log.1 → .2 → .3으로 밀고,
+    가장 오래된 것은 지운다. 새 activity.log의 맨 앞에는 아직 끝나지 않은 에이전트의 시작 기록을 옮겨 적어,
+    activity.log 하나만 읽어도 실행 중인 에이전트를 알 수 있게 한다.
 
 이 세션이 어느 사이클을 진행하는지 아는 법
     사이클을 시작한 방법에 따라 두 경우가 있다.
@@ -40,14 +51,24 @@
 """
 
 import datetime
+import fcntl
 import json
 import os
 import re
 import sys
 from pathlib import Path
 
-# activity.log에 남기는 도구 호출 요약(명령, 파일 경로)의 최대 길이
+# activity.log에 남기는 도구 호출 요약(명령, 파일 경로)과 도구 설명, 보고의 최대 길이
 TARGET_MAX_LENGTH = 100
+DESCRIPTION_MAX_LENGTH = 100
+REPORT_MAX_LENGTH = 300
+
+# 에이전트가 일을 마치고 결과를 돌려줄 때 쓰는 도구. 입력의 message가 에이전트의 보고다.
+HANDBACK_TOOL = "SubagentHandback"
+
+# activity.log를 돌리는 크기와 남기는 옛 파일 수. 기록 한 줄은 300바이트 안팎이다.
+MAX_LOG_BYTES = 1024 * 1024
+ROTATED_LOG_COUNT = 3
 
 # 사이클이 중지되어도 막지 않는 도구.
 # SubagentHandback은 서브에이전트가 일을 마치고 결과를 돌려줄 때 쓰는 도구다.
@@ -107,6 +128,14 @@ def summarize(tool, tool_input, harness):
     return ""
 
 
+def one_line(text, max_length):
+    """여러 줄 글을 공백 하나로 이어 한 줄로 만들고 max_length에서 자른다."""
+    if not isinstance(text, str):
+        return None
+    joined = " ".join(text.split())
+    return joined[:max_length] or None
+
+
 def cycle_state(folder):
     record = folder / "record.md"
     if not record.exists():
@@ -140,6 +169,39 @@ def claude_pid():
     return int(os.environ.get("CLAUDE_PID") or os.getppid())
 
 
+def running_agent_entries(log_path):
+    """log_path에서 시작 기록은 있고 끝 기록은 없는 에이전트의 시작 기록."""
+    running = {}
+    for line in log_path.read_text().splitlines():
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if entry.get("event") == "agent_start":
+            running[entry.get("agent_id")] = entry
+        elif entry.get("event") == "agent_stop":
+            running.pop(entry.get("agent_id"), None)
+    return list(running.values())
+
+
+def rotated_log_path(log_path, number):
+    return log_path.with_name(f"{log_path.name}.{number}")
+
+
+def rotate_if_full(log_path):
+    """log_path가 MAX_LOG_BYTES 이상이면 .1, .2, …로 밀고, 실행 중인 에이전트의 시작 기록을 새 파일에 옮긴다."""
+    if not log_path.exists() or log_path.stat().st_size < MAX_LOG_BYTES:
+        return
+    carried_entries = running_agent_entries(log_path)
+    for number in range(ROTATED_LOG_COUNT, 0, -1):
+        source = log_path if number == 1 else rotated_log_path(log_path, number - 1)
+        if source.exists():
+            source.replace(rotated_log_path(log_path, number))
+    with open(log_path, "a") as log_file:
+        for entry in carried_entries:
+            log_file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
 def log(folder, data, **fields):
     entry = {
         "time": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -147,10 +209,15 @@ def log(folder, data, **fields):
         "pid": claude_pid(),
         "agent_id": data.get("agent_id"),
         "agent": data.get("agent_type") or "개발자",
-        **fields,
+        **{key: value for key, value in fields.items() if value is not None},
     }
-    with open(folder / "activity.log", "a") as log_file:
-        log_file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    log_path = folder / "activity.log"
+    # 개발자와 여러 에이전트의 훅이 동시에 실행된다. 돌리기와 쓰기가 섞이지 않게 잠근다. 잠금은 파일을 닫으면 풀린다.
+    with open(folder / "activity.lock", "a") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        rotate_if_full(log_path)
+        with open(log_path, "a") as log_file:
+            log_file.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
 def bind_if_here_command(cycles, data):
@@ -199,11 +266,17 @@ def main():
                 file=sys.stderr,
             )
             return 2
-        target = summarize(tool, data.get("tool_input"), harness)
-        log(folder, data, event="tool", tool=tool, target=target[:TARGET_MAX_LENGTH])
+        tool_input = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+        if tool == HANDBACK_TOOL:
+            log(folder, data, event="report", report=one_line(tool_input.get("message"), REPORT_MAX_LENGTH))
+            return 0
+        target = summarize(tool, tool_input, harness)
+        description = one_line(tool_input.get("description"), DESCRIPTION_MAX_LENGTH)
+        log(folder, data, event="tool", tool=tool, target=target[:TARGET_MAX_LENGTH], description=description)
     elif event in EVENT_NAMES:
         detail = next((data[field] for field in DETAIL_FIELDS if data.get(field)), None)
-        log(folder, data, event=EVENT_NAMES[event], detail=detail)
+        report = one_line(data.get("last_assistant_message"), REPORT_MAX_LENGTH)
+        log(folder, data, event=EVENT_NAMES[event], detail=detail, report=report)
     return 0
 
 
