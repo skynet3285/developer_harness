@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""작업 사이클 훅.
+
+하는 일
+    Claude Code 세션이 사이클을 진행하는 동안, 그 사이클의 activity.log에 활동(도구 호출, 에이전트 시작과 끝)을
+    남긴다. ./cycle status는 이 기록을 읽어 보여 준다. 사이클이 중지되면 그 세션의 도구 실행을 막아 멈추게 한다.
+    사이클을 진행하지 않는 세션에서는 아무것도 하지 않는다.
+
+언제 실행되나
+    .claude/settings.json에 등록되어 있어, Claude Code가 아래 때마다 이 스크립트를 실행한다.
+    - 도구를 실행하기 직전(PreToolUse): 사이클이 중지되었으면 막고, 아니면 도구 호출을 기록한다.
+    - Bash 명령을 실행한 직후(PostToolUse): 아래 "경우 2"의 연결을 만든다.
+    - 서브에이전트가 시작하고 끝날 때(SubagentStart, SubagentStop): 실행 중인 에이전트를 기록한다.
+    - 사람이 메시지를 입력할 때(UserPromptSubmit): 아래 "경우 2"의 연결을 푼다.
+
+이 세션이 어느 사이클을 진행하는지 아는 법
+    사이클을 시작한 방법에 따라 두 경우가 있다.
+
+    경우 1. 사람이 터미널에서 ./cycle start <이름> 또는 ./cycle resume <이름>을 실행했다.
+        ./cycle이 Claude Code를 새로 열면서 환경 변수 CYCLE_NAME=<이름>을 넘긴다.
+        이 세션에서 실행되는 훅은 모두 이 값을 받으므로, CYCLE_NAME이 곧 사이클 이름이다.
+
+    경우 2. 이미 열려 있는 Claude Code 세션에서 대화로 사이클을 시작했다.
+        개발자가 cycle-control 스킬에 따라 ./cycle start <이름> --here를 실행한다(이어 갈 때는 resume).
+        --here는 새 세션을 열지 않으므로 이 세션에는 CYCLE_NAME이 없다.
+        그래서 그 명령이 끝난 직후 이 스크립트가 이 세션의 ID를 cycles/<이름>/session 파일에 적어 둔다.
+        이후로는 이 세션의 ID가 적힌 사이클을 찾는다.
+        사이클이 끝나거나 중지된 뒤 사람이 새 메시지를 입력하면 session 파일을 지운다.
+        그러면 이 세션은 사이클과 상관없는 보통 세션으로 돌아간다.
+"""
+
+import datetime
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+# activity.log에 남기는 도구 호출 요약(명령, 파일 경로)의 최대 길이
+TARGET_MAX_LENGTH = 100
+
+# 사이클이 중지되어도 막지 않는 도구.
+# SubagentHandback은 서브에이전트가 일을 마치고 결과를 돌려줄 때 쓰는 도구다.
+# 이것까지 막으면 서브에이전트가 끝나지 못하고 같은 시도를 되풀이한다.
+ALWAYS_ALLOWED_TOOLS = ("SubagentHandback",)
+
+FINISHED_STATES = ("완료", "중지")
+
+# "경우 2"의 연결을 만드는 명령: ./cycle start <이름> --here, ./cycle resume <이름> --here
+# 명령의 첫 줄이 ./cycle로 시작할 때만 인정한다. 앞에 "cd <경로> &&"는 붙어 있어도 된다.
+# 다른 명령 안에 이 글이 들어 있는 경우(예: 문서를 고치는 명령에 든 사용 예시)는 연결하지 않는다.
+HERE_COMMAND = re.compile(r"^\s*(?:cd\s+\S+\s*&&\s*)?\./cycle\s+(?:start|resume)\s+([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)(?:\s[^\n]*)?\s--here\b")
+
+# 사람이 입력한 것이 아닌데 UserPromptSubmit으로 들어오는 메시지의 시작 부분.
+# 서브에이전트의 결과 보고, 백그라운드 작업 알림이 이렇게 들어온다. 이것으로는 연결을 풀지 않는다.
+SYSTEM_PROMPT_PREFIXES = ("<agent-message", "<task-notification")
+
+
+def summarize(tool, tool_input, harness):
+    """status에 보여 줄 도구 호출 한 줄 요약."""
+    if not isinstance(tool_input, dict):
+        return ""
+    if tool == "Bash":
+        return tool_input.get("command", "").splitlines()[0] if tool_input.get("command") else ""
+    if "file_path" in tool_input:
+        path = Path(tool_input["file_path"])
+        try:
+            return str(path.relative_to(harness))
+        except ValueError:
+            return str(path)
+    if tool == "Agent":
+        return f"{tool_input.get('subagent_type', '')}: {tool_input.get('description', '')}"
+    if tool == "Skill":
+        return tool_input.get("skill", "")
+    if tool == "AskUserQuestion":
+        questions = tool_input.get("questions") or [{}]
+        return questions[0].get("question", "")
+    for key in ("pattern", "query", "url", "message"):
+        if key in tool_input:
+            return str(tool_input[key])
+    return ""
+
+
+def cycle_state(folder):
+    record = folder / "record.md"
+    if not record.exists():
+        return None
+    match = re.search(r"## 현재 위치\n- .*상태: ([^\n/]+)", record.read_text())
+    return match.group(1).strip() if match else None
+
+
+def bound_cycles(cycles, session_id):
+    """"경우 2"로 이 세션과 연결된 사이클 폴더 목록. 가장 최근에 연결한 것이 맨 앞이다."""
+    if not session_id or not cycles.is_dir():
+        return []
+    bound = [f for f in cycles.glob("*/session") if f.read_text().strip() == session_id]
+    return [f.parent for f in sorted(bound, key=lambda f: f.stat().st_mtime, reverse=True)]
+
+
+def current_cycle(cycles, session_id):
+    """이 세션이 진행 중인 사이클 폴더. "경우 1"(CYCLE_NAME)을 먼저 보고, 없으면 "경우 2"(session 파일)를 본다. 없으면 None."""
+    name = os.environ.get("CYCLE_NAME")
+    if name:
+        folder = cycles / name
+        return folder if folder.is_dir() else None
+    bound = bound_cycles(cycles, session_id)
+    return bound[0] if bound else None
+
+
+def log(folder, data, **fields):
+    entry = {
+        "time": datetime.datetime.now().isoformat(timespec="seconds"),
+        "agent_id": data.get("agent_id"),
+        "agent": data.get("agent_type") or "개발자",
+        **fields,
+    }
+    with open(folder / "activity.log", "a") as log_file:
+        log_file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def bind_if_here_command(cycles, data):
+    """방금 실행한 Bash 명령이 --here 명령이면, 이 세션의 ID를 그 사이클의 session 파일에 적는다("경우 2"의 연결)."""
+    command = (data.get("tool_input") or {}).get("command", "")
+    match = HERE_COMMAND.match(command.split("\n", 1)[0])
+    if not match:
+        return
+    folder = cycles / match.group(1)
+    if folder.is_dir() and cycle_state(folder) not in FINISHED_STATES:
+        (folder / "session").write_text(data["session_id"] + "\n")
+
+
+def release_finished(cycles, data):
+    """사람이 새 메시지를 입력했을 때, 이 세션과 연결된 사이클 중 끝났거나 중지된 것의 session 파일을 지운다."""
+    if os.environ.get("CYCLE_NAME") or str(data.get("prompt", "")).startswith(SYSTEM_PROMPT_PREFIXES):
+        return
+    for folder in bound_cycles(cycles, data.get("session_id")):
+        if cycle_state(folder) in FINISHED_STATES:
+            (folder / "session").unlink()
+
+
+def main():
+    harness = Path(os.environ.get("CLAUDE_PROJECT_DIR", ".")).resolve()
+    cycles = harness / "cycles"
+    data = json.load(sys.stdin)
+    event = data.get("hook_event_name")
+    tool = data.get("tool_name", "")
+
+    if event == "UserPromptSubmit":
+        release_finished(cycles, data)
+        return 0
+    if event == "PostToolUse":
+        if tool == "Bash":
+            bind_if_here_command(cycles, data)
+        return 0
+
+    folder = current_cycle(cycles, data.get("session_id"))
+    if folder is None:
+        return 0
+
+    if event == "PreToolUse":
+        if tool not in ALWAYS_ALLOWED_TOOLS and cycle_state(folder) == "중지":
+            log(folder, data, event="blocked", tool=tool)
+            print(
+                f"사이클 {folder.name}은 사람이 중지했습니다. 도구를 더 실행하지 말고, 하던 일을 멈추고 끝내세요.",
+                file=sys.stderr,
+            )
+            return 2
+        target = summarize(tool, data.get("tool_input"), harness)
+        log(folder, data, event="tool", tool=tool, target=target[:TARGET_MAX_LENGTH])
+    elif event == "SubagentStart":
+        log(folder, data, event="agent_start")
+    elif event == "SubagentStop":
+        log(folder, data, event="agent_stop")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as error:  # 훅 오류로 세션을 막지 않는다
+        print(f"cycle-activity 훅 오류: {error}", file=sys.stderr)
+        sys.exit(0)

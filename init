@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""하네스 초기 설정: 이 하네스의 이름과 설정을 harness.local.md에 적고, 필요한 프로그램과 폴더를 준비한다.
+
+사용법은 README.md의 "준비" 절에 있다.
+"""
+
+import argparse
+import importlib.machinery
+import importlib.util
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HARNESS = Path(__file__).resolve().parent
+NAME_FILE = HARNESS / "harness.local.md"
+NAME_MAX_LENGTH = 20
+NAME_FORBIDDEN = re.compile(r"[/\\`\n\r\t]")
+RESET_VALUE = "default"
+
+REQUIRED_PROGRAMS = {
+    "claude": "Claude Code. 개발자와 에이전트를 실행한다",
+    "git": "대상 저장소를 clone하고 커밋한다",
+    "python3": "./cycle과 훅을 실행한다",
+}
+OPTIONAL_PROGRAMS = {
+    "gh": "PR을 만든다. 없으면 PR 만들기를 건너뛴다",
+}
+
+
+def load_cycle_module():
+    """검토 모드의 값, 기본값, 설정 읽기는 ./cycle에 하나만 두고 여기서 가져다 쓴다."""
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("cycle_command", str(HARNESS / "cycle"))
+    spec = importlib.util.spec_from_loader("cycle_command", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+CYCLE = load_cycle_module()
+SETTING_OPTIONS = {"설계 검토": "design_review", "결과 검토": "result_review"}
+
+
+def write_file(name, settings):
+    lines = [f"- {key}: {CYCLE.REVIEW_MODES[settings[key]]}" for key in SETTING_OPTIONS if key in settings]
+    NAME_FILE.write_text(
+        "# 이 하네스의 이름과 설정\n\n"
+        "`./init`이 만든 파일입니다. 바꾸려면 `./init`을 다시 실행합니다(`README.md`의 \"준비\").\n\n"
+        f"- 이름: {name}\n"
+        f"- 하네스: 개발자 {name} 하네스\n"
+        f"- 개발자: 개발자 {name}\n\n"
+        "## 설정\n\n"
+        "여기 없는 항목은 `./cycle`에 정해진 기본값을 씁니다.\n\n"
+        + ("\n".join(lines) + "\n" if lines else "(사람이 정한 설정 없음)\n")
+        + "\n새 사이클의 검토 모드는 `./cycle start`가 이 설정으로 정해 그 사이클의 `record.md`에 적습니다. "
+        "진행 중인 사이클은 자기 `record.md`를 따릅니다.\n"
+    )
+
+
+def validate(name):
+    if not name.strip() or name != name.strip():
+        return "이름이 비어 있거나 앞뒤에 공백이 있습니다."
+    if len(name) > NAME_MAX_LENGTH:
+        return f"이름은 {NAME_MAX_LENGTH}자 이하로 씁니다."
+    if NAME_FORBIDDEN.search(name):
+        return "이름에 /, \\, `, 줄바꿈, 탭은 쓸 수 없습니다."
+    return None
+
+
+def check_programs():
+    print("프로그램")
+    missing = []
+    for program, purpose in {**REQUIRED_PROGRAMS, **OPTIONAL_PROGRAMS}.items():
+        found = shutil.which(program)
+        mark = "있음" if found else ("없음 (필수)" if program in REQUIRED_PROGRAMS else "없음")
+        print(f"  {program:<8} {mark:<10} {purpose}")
+        if not found and program in REQUIRED_PROGRAMS:
+            missing.append(program)
+    if shutil.which("gh"):
+        logged_in = subprocess.run(["gh", "auth", "status"], capture_output=True).returncode == 0
+        print(f"  gh 로그인 {'됨' if logged_in else '안 됨. PR을 만들려면 gh auth login'}")
+    return missing
+
+
+def ask_yes(question):
+    try:
+        return input(f"{question} [y/N] ").strip().lower() == "y"
+    except EOFError:
+        return False
+
+
+def main():
+    mode_choices = [*CYCLE.REVIEW_MODES, RESET_VALUE]
+    parser = argparse.ArgumentParser(prog="./init", description="하네스 초기 설정")
+    parser.add_argument("name", nargs="?", help="하네스 이름. '개발자 <이름> 하네스'로 쓰인다. 이미 정했으면 생략할 수 있다")
+    parser.add_argument("--design-review", choices=mode_choices, help=f"새 사이클의 설계 검토 모드. {RESET_VALUE}는 설정을 지우고 기본값을 쓴다")
+    parser.add_argument("--result-review", choices=mode_choices, help=f"새 사이클의 결과 검토 모드. {RESET_VALUE}는 설정을 지우고 기본값을 쓴다")
+    parser.add_argument("--yes", action="store_true", help="이미 이름이 있어도 묻지 않고 바꾼다")
+    args = parser.parse_args()
+
+    current = CYCLE.harness_name()
+    name = args.name or current
+    if not name:
+        sys.exit("하네스 이름을 정합니다: ./init <이름>")
+    error = validate(name)
+    if error:
+        sys.exit(error)
+    if current and name != current and not args.yes:
+        if not ask_yes(f"이 하네스의 이름은 '{current}'입니다. '{name}'(으)로 바꿀까요?"):
+            print("바꾸지 않았습니다.")
+            return
+
+    settings = CYCLE.harness_settings()
+    for key, option in SETTING_OPTIONS.items():
+        value = getattr(args, option)
+        if value == RESET_VALUE:
+            settings.pop(key, None)
+        elif value:
+            settings[key] = value
+    write_file(name, settings)
+    for folder in ("cycles", "workspace"):
+        (HARNESS / folder).mkdir(exist_ok=True)
+
+    print(f"이 하네스: 개발자 {name} 하네스")
+    print(f"  {NAME_FILE.relative_to(HARNESS)}에 적었습니다. git은 이 파일을 추적하지 않습니다.\n")
+    print("새 사이클의 검토 모드")
+    for key in SETTING_OPTIONS:
+        if key in settings:
+            print(f"  {key}  {CYCLE.REVIEW_MODES[settings[key]]} (하네스 설정)")
+        else:
+            print(f"  {key}  {CYCLE.REVIEW_MODES[CYCLE.DEFAULT_REVIEW_MODES[key]]} (기본값)")
+    print()
+    missing = check_programs()
+    print()
+    if missing:
+        sys.exit(f"필수 프로그램이 없습니다: {', '.join(missing)}")
+    print("다음 순서")
+    print(f"  1. 이 폴더에서 claude를 한 번 대화형으로 열어 폴더 신뢰를 승인합니다: cd {HARNESS} && claude")
+    print("  2. 사이클을 시작합니다: ./cycle start <사이클 이름>")
+
+
+if __name__ == "__main__":
+    main()

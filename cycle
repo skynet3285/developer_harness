@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""작업 사이클 명령: start, status, stop, resume.
+
+사용법은 README.md의 "명령" 절에 있다.
+"""
+
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+from pathlib import Path
+
+HARNESS = Path(__file__).resolve().parent
+CYCLES = HARNESS / "cycles"
+NAME_FILE = HARNESS / "harness.local.md"
+
+NAME_PATTERN = re.compile(r"^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$")
+NAME_MAX_LENGTH = 50
+REVIEW_MODES = {"auto": "자동", "semi": "반자동", "manual": "수동"}
+# 검토 모드의 기본값. ./cycle start에 인자가 없고 harness.local.md의 "설정"에도 없을 때 쓴다.
+DEFAULT_REVIEW_MODES = {"설계 검토": "semi", "결과 검토": "semi"}
+FINISHED_STATES = ("완료", "중지")
+UNSET = "(미정)"
+RECENT_ACTION_COUNT = 3
+WATCH_INTERVAL_SECONDS = 2
+
+
+# ---------- 하네스 이름 ----------
+
+def harness_name():
+    """./init이 harness.local.md에 적은 이름. 설정 전이면 None."""
+    if not NAME_FILE.exists():
+        return None
+    match = re.search(r"^- 이름: (.+)$", NAME_FILE.read_text(), re.M)
+    return match.group(1).strip() if match else None
+
+
+def harness_settings():
+    """harness.local.md의 "## 설정"에 사람이 정한 값. {"설계 검토": "auto", ...}. 정하지 않은 항목은 없다."""
+    if not NAME_FILE.exists():
+        return {}
+    section = re.search(r"^## 설정\n(.*?)(?=^## |\Z)", NAME_FILE.read_text(), re.M | re.S)
+    codes = {korean: code for code, korean in REVIEW_MODES.items()}
+    settings = {}
+    for key, value in re.findall(r"^- (설계 검토|결과 검토): (\S+)$", section.group(1) if section else "", re.M):
+        if value in codes:
+            settings[key] = codes[value]
+    return settings
+
+
+def resolve_review_mode(key, given):
+    """검토 모드와 그 출처. 우선순위: 명령 인자 > 하네스 설정 > 기본값."""
+    if given:
+        return given, "인자"
+    settings = harness_settings()
+    if key in settings:
+        return settings[key], "하네스 설정"
+    return DEFAULT_REVIEW_MODES[key], "기본값"
+
+
+def require_harness_name():
+    name = harness_name()
+    if not name:
+        sys.exit("하네스 이름이 없습니다. 먼저 ./init <이름>을 실행합니다.")
+    return name
+
+
+def print_harness_title():
+    name = harness_name()
+    print(f"개발자 {name} 하네스" if name else "하네스 이름 없음 (./init <이름>으로 정한다)")
+    print()
+
+
+# ---------- record.md ----------
+
+def record_path(name):
+    return CYCLES / name / "record.md"
+
+
+def read_options(text):
+    section = re.search(r"## 옵션\n(.*?)\n## ", text, re.S)
+    options = {}
+    for line in (section.group(1) if section else "").splitlines():
+        match = re.match(r"- ([^:]+):\s*(.*)", line)
+        if match:
+            options[match.group(1).strip()] = match.group(2).strip()
+    return options
+
+
+def read_position(text):
+    match = re.search(r"## 현재 위치\n- (.+)", text)
+    position = {}
+    for part in (match.group(1) if match else "").split(" / "):
+        key, _, value = part.partition(":")
+        position[key.strip()] = value.strip()
+    return position
+
+
+def set_state(text, state):
+    return re.sub(r"(## 현재 위치\n- .*상태: )[^\n]*", lambda m: m.group(1) + state, text, count=1)
+
+
+def append_history(text, task, version, action, actor, content):
+    now = datetime.datetime.now().strftime("%m-%d %H:%M")
+    row = f"| {now} | {task} | {version} | {action} | {actor} | {content} |"
+    return text.rstrip("\n") + "\n" + row + "\n"
+
+
+def load_cycle(name):
+    path = record_path(name)
+    if not path.exists():
+        sys.exit(f"사이클이 없습니다: {name}")
+    text = path.read_text()
+    return text, read_options(text), read_position(text)
+
+
+# ---------- activity.log ----------
+
+def read_activity(name):
+    path = CYCLES / name / "activity.log"
+    if not path.exists():
+        return []
+    entries = []
+    for line in path.read_text().splitlines():
+        try:
+            entries.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return entries
+
+
+def running_agents(entries):
+    running = {}
+    for entry in entries:
+        if entry["event"] == "agent_start":
+            running[entry["agent_id"]] = entry
+        elif entry["event"] == "agent_stop":
+            running.pop(entry["agent_id"], None)
+    return list(running.values())
+
+
+def recent_actions(entries, agent_id):
+    tools = [e for e in entries if e["event"] == "tool" and e.get("agent_id") == agent_id]
+    return tools[-RECENT_ACTION_COUNT:]
+
+
+# ---------- 출력 ----------
+
+def parse_time(value):
+    return datetime.datetime.fromisoformat(value)
+
+
+def format_elapsed(seconds):
+    minutes, seconds = divmod(int(seconds), 60)
+    return f"{minutes}분 {seconds}초" if minutes else f"{seconds}초"
+
+
+def describe_position(position):
+    task = position.get("작업", "-")
+    if task in ("", "-"):
+        return "-"
+    parts = [f"{task} 작업"]
+    if position.get("단계", "-") not in ("", "-"):
+        parts.append(position["단계"])
+    parts.append(f"{position.get('회차', '-')}회차 {position.get('버전', '-')}")
+    feedback = position.get("피드백", "")
+    counts = re.match(r"개발자 (\d+), 사람 (\d+)", feedback)
+    if counts:
+        parts.append(f"피드백 개발자 {counts.group(1)}/5, 사람 {counts.group(2)}/5")
+    return " · ".join(parts)
+
+
+def first_requirement_line(name):
+    brief = CYCLES / name / "brief.md"
+    if not brief.exists():
+        return "-"
+    match = re.search(r"## 요구사항\n+(.+)", brief.read_text())
+    return match.group(1).strip() if match else "-"
+
+
+def pad(text, width):
+    """한글처럼 두 칸을 차지하는 글자를 고려해 오른쪽을 공백으로 채운다."""
+    shown = sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+    return text + " " * max(width - shown, 0)
+
+
+def print_list():
+    names = sorted(p.parent.name for p in CYCLES.glob("*/record.md")) if CYCLES.exists() else []
+    if not names:
+        print("사이클이 없습니다. `./cycle start <이름>`으로 시작합니다.")
+        return
+    width = max(len(n) for n in names) + 2
+    print(pad("이름", width) + pad("상태", 12) + "위치")
+    for name in names:
+        _, _, position = load_cycle(name)
+        print(pad(name, width) + pad(position.get("상태", "-"), 12) + describe_position(position))
+
+
+def print_detail(name):
+    _, options, position = load_cycle(name)
+    repo = options.get("대상 저장소", UNSET)
+    branch = options.get("브랜치", UNSET)
+    print(f"사이클    {name}")
+    print(f"요구사항  {first_requirement_line(name)}")
+    print(f"대상      {repo} ({branch})")
+    print(f"검토      설계 {options.get('설계 검토', '-')} · 결과 {options.get('결과 검토', '-')}")
+    print(f"위치      {describe_position(position)}")
+    print(f"상태      {position.get('상태', '-')}")
+
+    entries = read_activity(name)
+    now = datetime.datetime.now()
+    agents = running_agents(entries)
+    print()
+    print("실행 중인 에이전트")
+    if agents:
+        for agent in agents:
+            started = parse_time(agent["time"])
+            print(f"  {agent['agent']}  {started:%H:%M}부터 ({format_elapsed((now - started).total_seconds())})")
+    else:
+        print("  없음")
+
+    focus = agents[-1] if agents else None
+    actions = recent_actions(entries, focus["agent_id"] if focus else None)
+    print()
+    print(f"최근 행동 ({focus['agent'] if focus else '개발자'})")
+    if actions:
+        for action in actions:
+            print(f"  {parse_time(action['time']):%H:%M:%S}  {action['tool']:<6} {action['target']}")
+    else:
+        print("  기록 없음")
+    if entries:
+        idle = (now - parse_time(entries[-1]["time"])).total_seconds()
+        print(f"\n마지막 기록: {format_elapsed(idle)} 전")
+
+
+# ---------- 명령 ----------
+
+def launch_claude(name):
+    if shutil.which("claude") is None:
+        sys.exit("claude 명령을 찾을 수 없습니다.")
+    session_name = f"개발자 {require_harness_name()} · {name}"
+    os.chdir(HARNESS)
+    env = dict(os.environ, CYCLE_NAME=name)
+    os.execvpe("claude", ["claude", "--name", session_name, f"/cycle cycles/{name}"], env)
+
+
+def command_start(args):
+    require_harness_name()
+    name = args.name
+    if not NAME_PATTERN.match(name) or len(name) > NAME_MAX_LENGTH:
+        sys.exit(
+            f"이름 형식이 맞지 않습니다: {name}\n"
+            f"영어 글자, 숫자, 하이픈으로 {NAME_MAX_LENGTH}자 이하로 씁니다. "
+            "하이픈으로 시작하거나 끝나지 않고, 연달아 쓰지 않습니다. 예: coupon-fixed-discount"
+        )
+    folder = CYCLES / name
+    if folder.exists():
+        sys.exit(f"이미 있는 사이클 이름입니다: {name}")
+
+    if args.req_file:
+        requirement = Path(args.req_file).read_text().strip()
+    elif args.req:
+        requirement = args.req.strip()
+    else:
+        requirement = "(주지 않음. 개발자가 사이클 이름으로 초안을 써서 사람에게 확인받는다.)"
+    repo = f"workspace/{args.repo}" if args.repo else UNSET
+    branch = args.branch or UNSET
+    design_code, design_source = resolve_review_mode("설계 검토", args.design_review)
+    result_code, result_source = resolve_review_mode("결과 검토", args.result_review)
+    design_review = REVIEW_MODES[design_code]
+    result_review = REVIEW_MODES[result_code]
+    today = datetime.date.today().isoformat()
+
+    folder.mkdir(parents=True)
+    (folder / "brief.md").write_text(
+        f"# 브리프: {name}\n\n"
+        f"## 요구사항\n\n{requirement}\n\n"
+        f"## 옵션\n"
+        f"- 대상 저장소: {repo}\n"
+        f"- 브랜치: {branch}\n"
+        f"- 설계 검토: {design_review}\n"
+        f"- 결과 검토: {result_review}\n"
+    )
+    record = (
+        f"# {name}\n\n"
+        f"## 옵션\n"
+        f"- 시작일: {today}\n"
+        f"- 대상 저장소: {repo}\n"
+        f"- 브랜치: {branch}\n"
+        f"- 시작 커밋: {UNSET}\n"
+        f"- 설계 검토: {design_review}\n"
+        f"- 결과 검토: {result_review}\n"
+        f"- 검사 명령: {UNSET}\n\n"
+        f"## 현재 위치\n"
+        f"- 작업: - / 단계: - / 회차: - / 버전: - / 피드백: 개발자 0, 사람 0 / 상태: 준비\n\n"
+        f"## 이력\n"
+        f"| 시각 | 작업 | 버전 | 일 | 누가 | 내용 |\n"
+        f"|---|---|---|---|---|---|\n"
+    )
+    record_path(name).write_text(append_history(record, "-", "-", "시작", "사람", "./cycle start"))
+    print(f"사이클을 만들었습니다: cycles/{name}/")
+    print(f"검토 모드: 설계 {design_review}({design_source}) · 결과 {result_review}({result_source})")
+
+    if args.here:
+        print_here_notice(name)
+        return
+    if args.no_launch:
+        print(f"Claude Code를 열려면: ./cycle resume {name}")
+        return
+    launch_claude(name)
+
+
+def command_status(args):
+    if not args.name:
+        print_harness_title()
+        print_list()
+        return
+    load_cycle(args.name)
+    if not args.watch:
+        print_harness_title()
+        print_detail(args.name)
+        return
+    try:
+        while True:
+            print("\033[2J\033[H", end="")
+            print_harness_title()
+            print_detail(args.name)
+            print(f"\n{WATCH_INTERVAL_SECONDS}초마다 새로 고침. 끝내려면 Ctrl+C")
+            time.sleep(WATCH_INTERVAL_SECONDS)
+    except KeyboardInterrupt:
+        print()
+
+
+def ask_yes(question):
+    try:
+        return input(f"{question} [y/N] ").strip().lower() == "y"
+    except EOFError:
+        return False
+
+
+def git(repo, *arguments, env=None):
+    return subprocess.run(["git", "-C", str(repo), *arguments], capture_output=True, text=True, env=env)
+
+
+def save_stop_patch(repo, base, patch_path):
+    """시작 커밋 이후의 모든 변경(커밋, 커밋하지 않은 변경, 새 파일)을 패치로 저장한다. 대상 저장소의 index는 건드리지 않는다."""
+    index = git(repo, "rev-parse", "--git-path", "index").stdout.strip()
+    with tempfile.TemporaryDirectory() as temp:
+        temp_index = Path(temp) / "index"
+        index_path = Path(index) if Path(index).is_absolute() else Path(repo) / index
+        if index_path.exists():
+            shutil.copy(index_path, temp_index)
+        env = dict(os.environ, GIT_INDEX_FILE=str(temp_index))
+        git(repo, "add", "-A", env=env)
+        diff = git(repo, "diff", "--cached", "--binary", base, env=env).stdout
+    if diff:
+        patch_path.write_text(diff)
+    return bool(diff)
+
+
+def command_stop(args):
+    name = args.name
+    text, options, position = load_cycle(name)
+    print_detail(name)
+    print()
+    if position.get("상태") in FINISHED_STATES:
+        sys.exit(f"이미 {position['상태']}된 사이클입니다.")
+    if not args.yes and not ask_yes("이 사이클을 중지할까요? 진행 중인 일과 남은 순서(검토, 커밋, push, PR)를 모두 그만둡니다."):
+        print("중지하지 않았습니다.")
+        return
+
+    stopped_at = describe_position(position)
+    text = set_state(text, "중지")
+    text = append_history(text, position.get("작업", "-"), position.get("버전", "-"), "중지", "사람", f"{stopped_at}에서 중지")
+    record_path(name).write_text(text)
+    print("사이클을 중지했습니다. 실행 중인 Claude Code 세션은 다음 도구를 실행하려는 순간 멈춥니다.")
+
+    repo = HARNESS / options.get("대상 저장소", UNSET)
+    start_commit = options.get("시작 커밋", UNSET)
+    if not (repo / ".git").exists() or not re.fullmatch(r"[0-9a-f]{7,40}", start_commit):
+        print("대상 저장소나 시작 커밋이 정해지기 전이라 대상 저장소는 건드리지 않았습니다.")
+        return
+
+    patch_path = CYCLES / name / "stopped.patch"
+    if not save_stop_patch(repo, start_commit, patch_path):
+        print("시작 커밋 이후 대상 저장소에 변경이 없습니다.")
+        return
+    print(f"시작 커밋 이후의 변경을 저장했습니다: {patch_path.relative_to(HARNESS)}")
+
+    if args.reset:
+        restore = True
+    elif args.keep or args.yes:
+        restore = False
+    else:
+        restore = ask_yes(
+            f"대상 저장소를 시작 커밋({start_commit[:7]})으로 되돌릴까요? "
+            "커밋하지 않은 변경, 새로 만든 파일, 이 사이클의 커밋이 지워집니다. push한 것은 그대로입니다."
+        )
+    if restore:
+        git(repo, "reset", "--hard", start_commit)
+        git(repo, "clean", "-fd")
+        decision = f"대상 저장소를 시작 커밋 {start_commit[:7]}으로 되돌림"
+    else:
+        decision = "대상 저장소를 그대로 둠"
+    text = append_history(record_path(name).read_text(), "-", "-", "중지", "사람", decision)
+    record_path(name).write_text(text)
+    print(decision + ". 변경은 stopped.patch에 남아 있습니다.")
+
+
+def print_here_notice(name):
+    """--here: 새 세션을 열지 않고, 이 명령을 실행한 Claude Code 세션이 사이클을 맡는다. 연결은 훅이 한다."""
+    print(f"이 세션이 사이클 {name}을 맡습니다. .claude/skills/cycle/SKILL.md의 절차를 입력 cycles/{name}으로 따릅니다.")
+
+
+def command_resume(args):
+    _, _, position = load_cycle(args.name)
+    if position.get("상태") in FINISHED_STATES:
+        sys.exit(f"{position['상태']}된 사이클은 이어 가지 않습니다.")
+    require_harness_name()
+    if args.here:
+        print_here_notice(args.name)
+        return
+    launch_claude(args.name)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="./cycle", description="작업 사이클 명령")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    start = commands.add_parser("start", help="사이클을 시작한다")
+    start.add_argument("name", help="사이클 이름. 예: coupon-fixed-discount")
+    start.add_argument("--repo", help="workspace/ 안의 대상 저장소 이름")
+    start.add_argument("--req", help="요구사항 원문")
+    start.add_argument("--req-file", help="요구사항을 읽을 파일")
+    start.add_argument("--branch", help="일할 브랜치")
+    start.add_argument("--design-review", choices=REVIEW_MODES, help="설계 검토 모드. 없으면 하네스 설정, 그것도 없으면 기본값")
+    start.add_argument("--result-review", choices=REVIEW_MODES, help="결과 검토 모드. 없으면 하네스 설정, 그것도 없으면 기본값")
+    start.add_argument("--no-launch", action="store_true", help="사이클 폴더만 만들고 Claude Code는 열지 않는다")
+    start.add_argument("--here", action="store_true", help="새 세션을 열지 않고, 이 명령을 실행한 Claude Code 세션이 사이클을 맡는다")
+    start.set_defaults(handler=command_start)
+
+    status = commands.add_parser("status", help="사이클 상태를 본다")
+    status.add_argument("name", nargs="?", help="사이클 이름. 없으면 전체 목록")
+    status.add_argument("--watch", action="store_true", help="2초마다 새로 고침")
+    status.set_defaults(handler=command_status)
+
+    stop = commands.add_parser("stop", help="사이클을 중지한다")
+    stop.add_argument("name", help="사이클 이름")
+    stop.add_argument("--yes", action="store_true", help="중지 확인을 묻지 않는다. 대상 저장소는 --reset이 없으면 그대로 둔다")
+    restore = stop.add_mutually_exclusive_group()
+    restore.add_argument("--reset", action="store_true", help="대상 저장소를 시작 커밋으로 되돌린다")
+    restore.add_argument("--keep", action="store_true", help="대상 저장소를 그대로 둔다")
+    stop.set_defaults(handler=command_stop)
+
+    resume = commands.add_parser("resume", help="끊긴 사이클을 이어 간다")
+    resume.add_argument("name", help="사이클 이름")
+    resume.add_argument("--here", action="store_true", help="새 세션을 열지 않고, 이 명령을 실행한 Claude Code 세션이 사이클을 맡는다")
+    resume.set_defaults(handler=command_resume)
+
+    args = parser.parse_args()
+    args.handler(args)
+
+
+if __name__ == "__main__":
+    main()
