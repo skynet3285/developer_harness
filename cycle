@@ -278,13 +278,16 @@ def format_elapsed(seconds):
 
 
 def describe_position(position):
+    """"실행 · 구현 · v2". 회차는 되돌려 다시 하는 2회차부터 버전 앞에 붙인다("설계 · 2회차 v1")."""
     task = position.get("작업", "-")
     if task in ("", "-"):
         return "-"
-    parts = [f"{task} 작업"]
+    parts = [task]
     if position.get("단계", "-") not in ("", "-"):
         parts.append(position["단계"])
-    parts.append(f"{position.get('회차', '-')}회차 {position.get('버전', '-')}")
+    round_number = position.get("회차", "-")
+    version = position.get("버전", "-")
+    parts.append(version if round_number in ("", "-", "1") else f"{round_number}회차 {version}")
     return " · ".join(parts)
 
 
@@ -305,6 +308,19 @@ def describe_feedback(position):
         return ""
     developer_count, human_count = int(counts.group(1)), int(counts.group(2))
     return f"{paint_feedback_count('개발자', developer_count)} · {paint_feedback_count('사람', human_count)}"
+
+
+def feedback_warning(position):
+    """목록에 붙일 피드백 경고. 어느 쪽이든 상한에 가까우면 그쪽 횟수만, 아니면 빈 문자열."""
+    counts = re.match(r"개발자 (\d+), 사람 (\d+)", position.get("피드백", ""))
+    if not counts:
+        return ""
+    near_limit = [
+        paint_feedback_count(who, int(count))
+        for who, count in zip(("개발자", "사람"), counts.groups())
+        if int(count) >= FEEDBACK_LIMIT - 1
+    ]
+    return " · ".join(near_limit)
 
 
 def paint_cycle_state(state):
@@ -379,9 +395,9 @@ def list_lines():
     for started, name, position in cycles:
         session, _ = session_state(read_activity(name))
         location = describe_position(position)
-        feedback = describe_feedback(position)
-        if location != "-" and feedback:
-            location += paint(" · 피드백 ", "dim") + feedback
+        warning = feedback_warning(position)
+        if location != "-" and warning:
+            location += paint(" · 피드백 ", "dim") + warning
         lines.append(
             session_mark(session) + " "
             + pad(paint(name, "bold"), name_width)
