@@ -46,6 +46,12 @@ WAITING_NOTIFICATIONS = {
 }
 
 
+MONITOR_COMMAND = "developer-harness-monitor"
+# developer-harness-monitor의 ./install이 쓰는 기본 설치 위치
+MONITOR_DEFAULT_PATH = Path.home() / ".local" / "share" / MONITOR_COMMAND / MONITOR_COMMAND
+MONITOR_TIMEOUT_SECONDS = 10
+
+
 # ---------- 하네스 이름 ----------
 
 def load_harness_config():
@@ -81,6 +87,41 @@ def resolve_review_mode(key, given):
     if key in settings:
         return settings[key], "하네스 설정"
     return DEFAULT_REVIEW_MODES[key], "기본값"
+
+
+def find_monitor():
+    """설치된 모니터 실행 파일. PATH에서 먼저 찾고, 없으면 기본 설치 위치를 본다. 설치되지 않았으면 None."""
+    found = shutil.which(MONITOR_COMMAND)
+    if found:
+        return found
+    if os.access(MONITOR_DEFAULT_PATH, os.X_OK):
+        return str(MONITOR_DEFAULT_PATH)
+    return None
+
+
+def register_with_monitor():
+    """이 하네스를 모니터에 등록한다. 이미 등록돼 있으면 모니터가 그대로 둔다.
+
+    반환값: 모니터가 없으면 None. 있으면 (성공 여부, 모니터가 출력한 글).
+    모니터 설정 폴더는 모니터의 규칙(환경 변수 DEVELOPER_HARNESS_MONITOR_HOME, 없으면 기본값)을 따른다.
+    """
+    monitor = find_monitor()
+    if monitor is None:
+        return None
+    try:
+        completed = subprocess.run(
+            [monitor, "add", str(HARNESS)], capture_output=True, text=True, timeout=MONITOR_TIMEOUT_SECONDS
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return False, str(error)
+    return completed.returncode == 0, (completed.stdout + completed.stderr).strip()
+
+
+def ensure_monitor_registration():
+    """사이클을 시작하거나 이어 갈 때 부른다. 등록에 실패하면 한 줄로 알리고, 사이클은 그대로 진행한다."""
+    result = register_with_monitor()
+    if result is not None and not result[0]:
+        print(f"모니터에 등록하지 못했습니다(사이클은 계속합니다): {result[1]}")
 
 
 def require_harness_name():
@@ -612,6 +653,7 @@ def command_start(args):
     record_path(folder_name).write_text(append_history(record, "-", "-", "시작", "사람", "./cycle start"))
     print(f"사이클을 만들었습니다: cycles/{folder_name}/")
     print(f"검토 모드: 설계 {design_review}({design_source}) · 결과 {result_review}({result_source})")
+    ensure_monitor_registration()
 
     if args.here:
         print_here_notice(folder_name)
@@ -722,6 +764,7 @@ def command_resume(args):
     if position.get("상태") in FINISHED_STATES:
         sys.exit(f"{position['상태']}된 사이클은 이어 가지 않습니다.")
     require_harness_name()
+    ensure_monitor_registration()
     if args.here:
         print_here_notice(name)
         return

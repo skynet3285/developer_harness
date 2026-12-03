@@ -78,6 +78,20 @@ def check_programs():
     return missing
 
 
+def print_monitor_registration():
+    print("모니터")
+    result = CYCLE.register_with_monitor()
+    if result is None:
+        print(f"  {CYCLE.MONITOR_COMMAND}가 설치되어 있지 않아 등록하지 않았습니다.")
+        print("  설치한 뒤에는 ./cycle start와 ./cycle resume을 실행할 때 등록합니다.")
+        return
+    is_registered, output = result
+    if is_registered:
+        print(f"  {output}")
+    else:
+        print(f"  등록하지 못했습니다: {output}")
+
+
 def ask_yes(question):
     try:
         return input(f"{question} [y/N] ").strip().lower() == "y"
@@ -125,6 +139,8 @@ def main():
             print(f"  {key}  {CYCLE.REVIEW_MODES[settings[key]]} (하네스 설정)")
         else:
             print(f"  {key}  {CYCLE.REVIEW_MODES[CYCLE.DEFAULT_REVIEW_MODES[key]]} (기본값)")
+    print()
+    print_monitor_registration()
     print()
     missing = check_programs()
     print()
