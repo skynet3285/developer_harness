@@ -90,6 +90,23 @@ def harness_title_lines():
 
 # ---------- record.md ----------
 
+def short_name(folder_name):
+    """사이클 폴더 이름에서 시작 시각을 뗀 이름. 시작 시각이 없는 폴더는 폴더 이름 그대로."""
+    match = FOLDER_NAME_PATTERN.match(folder_name)
+    return match.group(1) if match else folder_name
+
+
+def resolve_cycle(given):
+    """명령에 준 사이클을 폴더 이름으로 바꾼다. 폴더 이름이면 그대로, 짧은 이름이면 그 이름의 가장 최근 사이클."""
+    if record_path(given).exists():
+        return given
+    folders = [p.parent.name for p in CYCLES.glob("*/record.md")] if CYCLES.exists() else []
+    matching = sorted(folder for folder in folders if short_name(folder) == given)
+    if not matching:
+        sys.exit(f"사이클이 없습니다: {given}")
+    return matching[-1]
+
+
 def record_path(name):
     return CYCLES / name / "record.md"
 
@@ -389,10 +406,10 @@ def list_lines():
         text, options, position = load_cycle(name)
         cycles.append((started_at(name, text, options), name, position))
     cycles.sort(reverse=True)
-    name_header = "이름"
+    name_header = "사이클"
     name_width = max(display_width(n) for n in [name_header, *names]) + 2
-    lines = [paint("  " + pad(name_header, name_width) + pad("시작", 18) + pad("상태", 12) + pad("세션", 14) + "위치", "dim")]
-    for started, name, position in cycles:
+    lines = [paint("  " + pad(name_header, name_width) + pad("상태", 12) + pad("세션", 14) + "위치", "dim")]
+    for _, name, position in cycles:
         session, _ = session_state(read_activity(name))
         location = describe_position(position)
         warning = feedback_warning(position)
@@ -401,7 +418,6 @@ def list_lines():
         lines.append(
             session_mark(session) + " "
             + pad(paint(name, "bold"), name_width)
-            + pad(paint(f"{started:%Y-%m-%d %H:%M}", "dim"), 18)
             + pad(paint_cycle_state(position.get("상태", "-")), 12)
             + pad(paint_session(session), 14)
             + location
@@ -524,7 +540,7 @@ def watch(build_lines):
 def launch_claude(name):
     if shutil.which("claude") is None:
         sys.exit("claude 명령을 찾을 수 없습니다.")
-    session_name = f"개발자 {require_harness_name()} · {name}"
+    session_name = f"개발자 {require_harness_name()} · {short_name(name)}"
     os.chdir(HARNESS)
     env = dict(os.environ, CYCLE_NAME=name, CYCLE_HARNESS=str(HARNESS))
     os.execvpe("claude", ["claude", "--name", session_name, f"/cycle cycles/{name}"], env)
@@ -539,9 +555,10 @@ def command_start(args):
             f"영어 글자, 숫자, 하이픈으로 {NAME_MAX_LENGTH}자 이하로 씁니다. "
             "하이픈으로 시작하거나 끝나지 않고, 연달아 쓰지 않습니다. 예: coupon-fixed-discount"
         )
-    folder = CYCLES / name
+    folder_name = f"{datetime.datetime.now():{FOLDER_TIME_FORMAT}}_{name}"
+    folder = CYCLES / folder_name
     if folder.exists():
-        sys.exit(f"이미 있는 사이클 이름입니다: {name}")
+        sys.exit(f"같은 시각에 같은 이름으로 시작한 사이클이 있습니다: cycles/{folder_name}. 1분 뒤에 다시 시작합니다.")
 
     if args.req_file:
         requirement = Path(args.req_file).read_text().strip()
@@ -583,25 +600,24 @@ def command_start(args):
         f"| 시각 | 작업 | 버전 | 일 | 누가 | 내용 |\n"
         f"|---|---|---|---|---|---|\n"
     )
-    record_path(name).write_text(append_history(record, "-", "-", "시작", "사람", "./cycle start"))
-    print(f"사이클을 만들었습니다: cycles/{name}/")
+    record_path(folder_name).write_text(append_history(record, "-", "-", "시작", "사람", "./cycle start"))
+    print(f"사이클을 만들었습니다: cycles/{folder_name}/")
     print(f"검토 모드: 설계 {design_review}({design_source}) · 결과 {result_review}({result_source})")
 
     if args.here:
-        print_here_notice(name)
+        print_here_notice(folder_name)
         return
     if args.no_launch:
-        print(f"Claude Code를 열려면: ./cycle resume {name}")
+        print(f"Claude Code를 열려면: ./cycle resume {folder_name}")
         return
-    launch_claude(name)
+    launch_claude(folder_name)
 
 
 def command_status(args):
-    if args.name:
-        load_cycle(args.name)
+    name = resolve_cycle(args.name) if args.name else None
 
     def build_lines():
-        body = detail_lines(args.name) if args.name else list_lines()
+        body = detail_lines(name) if name else list_lines()
         return [*harness_title_lines(), *body]
 
     if args.watch and sys.stdout.isatty():
@@ -638,7 +654,7 @@ def save_stop_patch(repo, base, patch_path):
 
 
 def command_stop(args):
-    name = args.name
+    name = resolve_cycle(args.name)
     text, options, position = load_cycle(name)
     print_lines(detail_lines(name))
     print()
@@ -692,14 +708,15 @@ def print_here_notice(name):
 
 
 def command_resume(args):
-    _, _, position = load_cycle(args.name)
+    name = resolve_cycle(args.name)
+    _, _, position = load_cycle(name)
     if position.get("상태") in FINISHED_STATES:
         sys.exit(f"{position['상태']}된 사이클은 이어 가지 않습니다.")
     require_harness_name()
     if args.here:
-        print_here_notice(args.name)
+        print_here_notice(name)
         return
-    launch_claude(args.name)
+    launch_claude(name)
 
 
 def main():
@@ -707,7 +724,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
 
     start = commands.add_parser("start", help="사이클을 시작한다")
-    start.add_argument("name", help="사이클 이름. 예: coupon-fixed-discount")
+    start.add_argument("name", help="사이클 이름. 예: coupon-fixed-discount. 폴더는 cycles/<시작 시각>_<이름>")
     start.add_argument("--repo", help="workspace/ 안의 대상 저장소 이름")
     start.add_argument("--req", help="요구사항 원문")
     start.add_argument("--req-file", help="요구사항을 읽을 파일")
@@ -719,12 +736,12 @@ def main():
     start.set_defaults(handler=command_start)
 
     status = commands.add_parser("status", help="사이클 상태를 본다")
-    status.add_argument("name", nargs="?", help="사이클 이름. 없으면 전체 목록")
+    status.add_argument("name", nargs="?", help="사이클 폴더 이름(2026-12-03-0527_coupon) 또는 이름(coupon). 이름이면 그 이름의 가장 최근 사이클. 없으면 전체 목록")
     status.add_argument("--watch", action="store_true", help="2초마다 화면을 제자리에서 새로 그린다. Ctrl+C로 끝낸다")
     status.set_defaults(handler=command_status)
 
     stop = commands.add_parser("stop", help="사이클을 중지한다")
-    stop.add_argument("name", help="사이클 이름")
+    stop.add_argument("name", help="사이클 폴더 이름(2026-12-03-0527_coupon) 또는 이름(coupon). 이름이면 그 이름의 가장 최근 사이클")
     stop.add_argument("--yes", action="store_true", help="중지 확인을 묻지 않는다. 대상 저장소는 --reset이 없으면 그대로 둔다")
     restore = stop.add_mutually_exclusive_group()
     restore.add_argument("--reset", action="store_true", help="대상 저장소를 시작 커밋으로 되돌린다")
@@ -732,7 +749,7 @@ def main():
     stop.set_defaults(handler=command_stop)
 
     resume = commands.add_parser("resume", help="끊긴 사이클을 이어 간다")
-    resume.add_argument("name", help="사이클 이름")
+    resume.add_argument("name", help="사이클 폴더 이름(2026-12-03-0527_coupon) 또는 이름(coupon). 이름이면 그 이름의 가장 최근 사이클")
     resume.add_argument("--here", action="store_true", help="새 세션을 열지 않고, 이 명령을 실행한 Claude Code 세션이 사이클을 맡는다")
     resume.set_defaults(handler=command_resume)
 

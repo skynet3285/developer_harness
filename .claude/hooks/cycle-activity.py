@@ -39,8 +39,8 @@ activity.log가 커지면
     사이클을 시작한 방법에 따라 두 경우가 있다.
 
     경우 1. 사람이 터미널에서 ./cycle start <이름> 또는 ./cycle resume <이름>을 실행했다.
-        ./cycle이 Claude Code를 새로 열면서 환경 변수 CYCLE_NAME=<이름>과 CYCLE_HARNESS=<하네스 경로>를 넘긴다.
-        이 세션에서 실행되는 훅은 모두 이 값을 받으므로, CYCLE_NAME이 곧 사이클 이름이다.
+        ./cycle이 Claude Code를 새로 열면서 환경 변수 CYCLE_NAME=<사이클 폴더 이름>과 CYCLE_HARNESS=<하네스 경로>를 넘긴다.
+        이 세션에서 실행되는 훅은 모두 이 값을 받으므로, CYCLE_NAME이 곧 사이클 폴더 이름이다(cycles/<시작 시각>_<이름>).
         환경 변수는 자식 프로세스에 그대로 전해진다. 그래서 이 세션에서 다른 하네스의 Claude Code를 띄우면
         그 세션도 CYCLE_NAME을 받는다. CYCLE_HARNESS가 이 훅의 하네스와 다르면 CYCLE_NAME을 무시해,
         다른 하네스의 같은 이름 사이클에 기록하지 않는다. CYCLE_HARNESS가 없으면 이 하네스의 사이클로 본다.
@@ -48,7 +48,7 @@ activity.log가 커지면
     경우 2. 이미 열려 있는 Claude Code 세션에서 대화로 사이클을 시작했다.
         개발자가 cycle-control 스킬에 따라 ./cycle start <이름> --here를 실행한다(이어 갈 때는 resume).
         --here는 새 세션을 열지 않으므로 이 세션에는 CYCLE_NAME이 없다.
-        그래서 그 명령이 끝난 직후 이 스크립트가 이 세션의 ID를 cycles/<이름>/session 파일에 적어 둔다.
+        그래서 그 명령이 끝난 직후 이 스크립트가 이 세션의 ID를 그 사이클 폴더의 session 파일에 적어 둔다.
         이후로는 이 세션의 ID가 적힌 사이클을 찾는다.
         사이클이 끝나거나 중지된 뒤 사람이 새 메시지를 입력하면 session 파일을 지운다.
         그러면 이 세션은 사이클과 상관없는 보통 세션으로 돌아간다.
@@ -100,7 +100,9 @@ DETAIL_FIELDS = ("source", "reason", "notification_type")
 # "경우 2"의 연결을 만드는 명령: ./cycle start <이름> --here, ./cycle resume <이름> --here
 # 명령의 첫 줄이 ./cycle로 시작할 때만 인정한다. 앞에 "cd <경로> &&"는 붙어 있어도 된다.
 # 다른 명령 안에 이 글이 들어 있는 경우(예: 문서를 고치는 명령에 든 사용 예시)는 연결하지 않는다.
-HERE_COMMAND = re.compile(r"^\s*(?:cd\s+\S+\s*&&\s*)?\./cycle\s+(?:start|resume)\s+([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)(?:\s[^\n]*)?\s--here\b")
+HERE_COMMAND = re.compile(r"^\s*(?:cd\s+\S+\s*&&\s*)?\./cycle\s+(?:start|resume)\s+([A-Za-z0-9_-]+)(?:\s[^\n]*)?\s--here\b")
+# 사이클 폴더 이름 "<시작 시각>_<이름>". ./cycle의 FOLDER_NAME_PATTERN과 같다.
+FOLDER_NAME_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{4}_(.+)$")
 
 # 사람이 입력한 것이 아닌데 UserPromptSubmit으로 들어오는 메시지의 시작 부분.
 # 서브에이전트의 결과 보고, 백그라운드 작업 알림이 이렇게 들어온다. 이것으로는 연결을 풀지 않는다.
@@ -232,14 +234,25 @@ def log(folder, data, **fields):
             log_file.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
+def find_cycle_folder(cycles, given):
+    """명령에 쓴 사이클의 폴더. ./cycle의 resolve_cycle()과 같은 규칙: 폴더 이름이면 그대로, 짧은 이름이면 가장 최근 것."""
+    if (cycles / given).is_dir():
+        return cycles / given
+    matching = sorted(
+        folder for folder in cycles.glob(f"*_{given}")
+        if (match := FOLDER_NAME_PATTERN.match(folder.name)) and match.group(1) == given
+    )
+    return matching[-1] if matching else None
+
+
 def bind_if_here_command(cycles, data):
     """방금 실행한 Bash 명령이 --here 명령이면, 이 세션의 ID를 그 사이클의 session 파일에 적는다("경우 2"의 연결)."""
     command = (data.get("tool_input") or {}).get("command", "")
     match = HERE_COMMAND.match(command.split("\n", 1)[0])
     if not match:
         return
-    folder = cycles / match.group(1)
-    if folder.is_dir() and cycle_state(folder) not in FINISHED_STATES:
+    folder = find_cycle_folder(cycles, match.group(1))
+    if folder is not None and cycle_state(folder) not in FINISHED_STATES:
         (folder / "session").write_text(data["session_id"] + "\n")
 
 
