@@ -17,6 +17,9 @@ from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parent.parent
 SESSION_ID = "session-1"
+# 테스트를 실행한 셸에서 물려받으면 안 되는 환경 변수. Claude Code 안에서 테스트를 돌리면 CLAUDE_PID가
+# 그 세션의 프로세스를 가리켜, 가짜 세션의 기록이 살아 있는 실제 세션의 것으로 보인다.
+INHERITED_SESSION_VARIABLES = ("CLAUDE_PID", "CYCLE_NAME", "CYCLE_HARNESS")
 REPO = "demo"
 CHECK_COMMAND = "python3 -c \"print('검사 통과')\""
 DESIGN_DRAFT = f"""# 설계안: 인사말 바꾸기
@@ -43,7 +46,8 @@ class HarnessSandbox:
         shutil.copytree(SOURCE / ".claude" / "hooks", root / ".claude" / "hooks", ignore=shutil.ignore_patterns("__pycache__"))
         (root / "harness.local.json").write_text(json.dumps({"name": "test"}))
         # 설치된 모니터에 임시 하네스를 등록하지 않게 PATH와 HOME을 좁힌다.
-        self.env = dict(os.environ, PATH="/usr/bin:/bin", HOME=str(root), CLAUDE_PROJECT_DIR=str(root))
+        inherited = {key: value for key, value in os.environ.items() if key not in INHERITED_SESSION_VARIABLES}
+        self.env = dict(inherited, PATH="/usr/bin:/bin", HOME=str(root), CLAUDE_PROJECT_DIR=str(root))
         self.repo = root / "workspace" / REPO
         self.repo.mkdir(parents=True)
         self.git("init", "-q", "-b", "main")
@@ -292,6 +296,13 @@ class GuardTest(CycleTestCase):
         self.write_design(2)
         self.assertIsNone(h.call_agent("design-agent", "한 번 더"))
         self.assertIn("버전: v3 / 피드백: 개발자 2, 사람 0", h.position())
+
+    def test_sandbox_session_is_not_the_running_claude_session(self):
+        """활동 기록의 프로세스는 테스트 프로세스다. 테스트를 실행한 Claude Code 세션이 아니다."""
+        h = self.prepared()
+        h.call_agent("design-agent", "설계")
+        entries = [json.loads(line) for line in (h.folder / "activity.log").read_text().splitlines()]
+        self.assertEqual({entry["pid"] for entry in entries}, {os.getpid()})
 
     def test_next_step_after_session_start(self):
         h = self.harness
