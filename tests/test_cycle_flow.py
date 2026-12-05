@@ -1,4 +1,4 @@
-"""작업 사이클의 상태를 훅과 ./cycle이 기록하는지 확인한다.
+"""훅과 ./cycle이 작업 사이클의 기록을 맞게 남기는지 확인한다.
 
 임시 폴더에 하네스(./cycle과 훅)와 대상 저장소를 만들고, Claude Code가 훅에 넘기는 것과 같은 JSON을 넣어
 사이클 하나를 처음부터 끝까지 진행한다. 에이전트가 쓰는 파일은 테스트가 대신 쓴다.
@@ -153,19 +153,19 @@ class FullCycleTest(CycleTestCase):
         # 설계 초안
         self.assertIsNone(h.call_agent("design-agent", "설계해 주세요"))
         self.assertIn("버전: v1", h.position())
-        self.assertIn("상태: 작성 중", h.position())
+        self.assertIn("진행: 작성 중", h.position())
         context = h.hook("SubagentStart", agent_type="design-agent", agent_id="a1")["additionalContext"]
         self.assertIn("design/r1-v1.md", context)
         self.assertIn("brief.md", context)
         self.write_design(1)
         self.assertIn("검토", h.agent_returns("design-agent"))
-        self.assertIn("상태: 검토 중", h.position())
+        self.assertIn("진행: 검토 중", h.position())
 
         # 수동 검토: 턴을 마치면 응답을 기다리고, 응답이 오면 다시 검토한다.
         h.hook("Stop")
-        self.assertIn("상태: 응답 대기", h.position())
+        self.assertIn("진행: 응답 대기", h.position())
         h.hook("UserPromptSubmit", prompt="범위를 줄여 주세요")
-        self.assertIn("상태: 검토 중", h.position())
+        self.assertIn("진행: 검토 중", h.position())
         self.assertIsNone(h.call_agent("design-agent", "범위를 줄여 주세요"))
         self.assertIn("버전: v2 / 피드백: 1", h.position())
         self.assertEqual((h.folder / "design" / "r1-v1.feedback.md").read_text(), "범위를 줄여 주세요\n")
@@ -209,7 +209,7 @@ class FullCycleTest(CycleTestCase):
         self.assertIsNone(h.bash(commit))
 
         h.cycle("finish", "greeting")
-        self.assertIn("상태: 완료", h.position())
+        self.assertIn("진행: 완료", h.position())
         actions = [(task, action, actor) for task, _, action, actor in h.actions()]
         self.assertEqual(actions, [
             ("-", "준비", "개발자"),
@@ -248,7 +248,7 @@ class FeedbackLimitTest(CycleTestCase):
         report = (h.folder / "backtrack" / "1.md").read_text()
         self.assertIn("요구사항 재검토", report)
         self.assertIn("- 피드백: 5번", report)
-        self.assertIn("상태: 응답 대기", h.position())
+        self.assertIn("진행: 응답 대기", h.position())
         self.assertIn("결정 기다리는 중", h.cycle("status").stdout)
 
         # 다음 진행이 정해져 설계 에이전트를 다시 부르면 2회차가 시작된다.
@@ -304,25 +304,26 @@ class GuardTest(CycleTestCase):
         h = self.prepared()
         h.call_agent("design-agent", "설계")
         h.cycle("stop", "greeting", "--yes")
-        self.assertIn("상태: 중지", h.position())
+        self.assertIn("진행: 중지", h.position())
         self.assertEqual(json.loads((h.folder / "state.json").read_text())["state"], "중지")
         self.assertIn("이미 중지", h.cycle("finish", "greeting", check=False).stderr)
 
     def test_record_without_state_file_is_read(self):
-        """state.json이 없는 사이클도 현재 위치로 이어 간다. 피드백을 두 쪽으로 나눠 적은 형식은 합쳐 센다."""
+        """state.json이 없는 사이클도 현재 위치로 이어 간다. 진행 칸을 "상태"로 적고 피드백을 두 쪽으로 나눠 적은 형식도 읽는다."""
         h = self.prepared()
         (h.folder / "state.json").unlink()
         record = h.record().replace(
-            "작업: - / 단계: - / 회차: - / 버전: - / 피드백: 0 / 상태: 준비",
+            "작업: - / 단계: - / 회차: - / 버전: - / 피드백: 0 / 진행: 준비",
             "작업: 설계 / 단계: - / 회차: 1 / 버전: v3 / 피드백: 개발자 1, 사람 1 / 상태: 검토 대기",
         )
+        self.assertIn("상태: 검토 대기", record)
         (h.folder / "record.md").write_text(record)
         self.write_design(3)
         self.assertIsNone(h.call_agent("design-agent", "한 번 더"))
-        self.assertIn("버전: v4 / 피드백: 3 / 상태: 작성 중", h.position())
+        self.assertIn("버전: v4 / 피드백: 3 / 진행: 작성 중", h.position())
 
     def test_state_file_in_old_format_is_read(self):
-        """피드백을 두 쪽으로 나눠 세고 상태가 "사람 대기"인 state.json도 지금 형식으로 읽는다."""
+        """피드백을 두 쪽으로 나눠 세고 진행이 "사람 대기"인 state.json도 지금 형식으로 읽는다."""
         h = self.prepared()
         h.call_agent("design-agent", "설계")
         self.write_design(1)
@@ -331,7 +332,7 @@ class GuardTest(CycleTestCase):
         state.update(feedback={"developer": 2, "human": 2}, state="사람 대기", has_human_replied=False)
         (h.folder / "state.json").write_text(json.dumps(state, ensure_ascii=False))
         h.hook("UserPromptSubmit", prompt="고쳐 주세요")
-        self.assertIn("피드백: 4 / 상태: 검토 중", h.position())
+        self.assertIn("피드백: 4 / 진행: 검토 중", h.position())
         self.assertIsNone(h.call_agent("design-agent", "고쳐 주세요"))
         self.assertIn("피드백: 5", h.position())
 

@@ -1,17 +1,17 @@
-"""작업 사이클의 상태를 코드로 기록한다.
+"""작업 사이클의 기록(현재 위치와 이력)을 코드로 쓴다.
 
-사이클의 상태는 개발자(LLM)가 적지 않는다. 훅(cycle-activity.py)이 Claude Code의 사건(에이전트 시작과 끝, 턴의 끝,
+사이클 기록은 개발자(LLM)가 적지 않는다. 훅(cycle-activity.py)이 Claude Code의 사건(에이전트 시작과 끝, 턴의 끝,
 새 메시지, git 명령)을 보고, ./cycle의 명령(prepare, approve, backtrack, pr, finish)이 개발자의 결정을 받아
 이 모듈의 함수로 바꾼다. 규칙은 docs/용어와 단위 정의.md와 docs/작업 사이클 운영.md에 있다.
 
 파일
-    cycles/<사이클>/state.json  기계가 읽는 상태. 이 모듈만 쓴다.
+    cycles/<사이클>/state.json  기계가 읽는 현재 위치. 이 모듈만 쓴다.
     cycles/<사이클>/record.md   ./cycle status와 모니터가 읽는 사이클 기록. "현재 위치" 줄은 state.json에서 다시 만들고,
                                 이력은 줄을 덧붙인다. 형식은 docs/작업 사이클 운영.md 8장.
 
 state.json이 없는 사이클은 처음 읽을 때 record.md의 현재 위치로 만든다.
 
-여러 훅(개발자와 에이전트)과 ./cycle이 동시에 실행될 수 있어, 상태를 바꾸는 일은 모두 `CycleLock` 안에서 한다.
+여러 훅(개발자와 에이전트)과 ./cycle이 동시에 실행될 수 있어, 사이클 기록을 바꾸는 일은 모두 `CycleLock` 안에서 한다.
 """
 
 import datetime
@@ -68,11 +68,11 @@ OPTION_LINE_TEMPLATE = r"^(- {key}:)[^\n]*$"
 
 
 class CycleError(Exception):
-    """사이클의 상태로는 할 수 없는 일. 메시지는 개발자에게 보여 주고 출력하는 한국어 설명이다."""
+    """사이클의 현재 위치로는 할 수 없는 일. 메시지는 개발자에게 보여 주고 출력하는 한국어 설명이다."""
 
 
 class CycleLock:
-    """사이클 폴더 하나의 상태를 바꾸는 동안 잡는 잠금. 파일을 닫으면 풀린다."""
+    """사이클 폴더 하나의 기록을 바꾸는 동안 잡는 잠금. 파일을 닫으면 풀린다."""
 
     def __init__(self, folder):
         self.path = Path(folder) / LOCK_FILE
@@ -126,7 +126,7 @@ def is_set(value):
 
 
 def state_from_record(folder):
-    """state.json이 없는 사이클의 상태. record.md의 현재 위치로 만든다."""
+    """state.json이 없는 사이클의 현재 위치. record.md의 현재 위치로 만든다."""
     text = (Path(folder) / RECORD_FILE).read_text()
     match = re.search(r"## 현재 위치\n- (.+)", text)
     position = {}
@@ -145,7 +145,8 @@ def state_from_record(folder):
     version = re.search(r"v(\d+)$", position.get("버전", ""))
     state["version"] = int(version.group(1)) if version else 0
     state["feedback"] = read_feedback_count(position.get("피드백", ""))
-    state["state"] = position.get("상태", STATE_PREPARING) or STATE_PREPARING
+    # 진행 칸을 "상태"라고 적은 기록도 같은 칸으로 읽는다.
+    state["state"] = position.get("진행") or position.get("상태") or STATE_PREPARING
     return normalize_old_format(state)
 
 
@@ -155,7 +156,7 @@ def read_feedback_count(text):
 
 
 def normalize_old_format(state):
-    """다른 형식으로 적힌 상태(나눠 센 피드백, 이전 상태 이름)를 지금 형식으로 바꾼다."""
+    """다른 형식으로 적힌 현재 위치(나눠 센 피드백, 이전 진행 이름)를 지금 형식으로 바꾼다."""
     if isinstance(state["feedback"], dict):
         state["feedback"] = sum(state["feedback"].values())
     state["state"] = STATES_BY_OLD_NAME.get(state["state"], state["state"])
@@ -179,7 +180,7 @@ def describe_position(state):
     version = f"v{state['version']}" if state["version"] else NONE
     return (
         f"작업: {task} / 단계: {state['stage']} / 회차: {round_number or NONE} / 버전: {version}"
-        f" / 피드백: {state['feedback']} / 상태: {state['state']}"
+        f" / 피드백: {state['feedback']} / 진행: {state['state']}"
     )
 
 
@@ -199,7 +200,7 @@ def save_state(folder, state):
 
 
 def append_history(folder, state, action, actor, content):
-    """이력 표에 줄 하나를 덧붙인다. 작업과 버전 칸은 지금 상태의 값이다."""
+    """이력 표에 줄 하나를 덧붙인다. 작업과 버전 칸은 현재 위치의 값이다."""
     version = f"v{state['version']}" if state["version"] else NONE
     content = " ".join(str(content).split()).replace("|", "/") or NONE
     row = f"| {now_text()} | {state['task']} | {version} | {action} | {actor} | {content} |"
@@ -293,9 +294,9 @@ def first_line(text, max_length=120):
 
 
 def start_agent(folder, agent_type, prompt):
-    """개발자가 design-agent나 execution-agent를 부르기 직전. 맡길 일의 작업, 단계, 회차, 버전을 정해 기록한다.
+    """개발자가 design-agent나 execution-agent를 부르기 직전. 맡길 일의 작업, 작업 단계, 회차, 버전을 정해 기록한다.
 
-    같은 작업과 단계를 산출물이 나온 뒤 다시 맡기면 피드백이다. 지시문을 그 버전의 피드백 파일로 남기고 버전을 올린다.
+    같은 작업과 작업 단계를 산출물이 나온 뒤 다시 맡기면 피드백이다. 지시문을 그 버전의 피드백 파일로 남기고 버전을 올린다.
     설계 작업의 피드백 상한을 넘거나 순서가 맞지 않으면 CycleError를 낸다. 훅은 이 메시지로 에이전트 호출을 막는다.
     """
     folder = Path(folder)
@@ -393,10 +394,10 @@ def agent_context(folder, agent_type):
 
 
 def finish_agent(folder, agent_type, is_completed):
-    """개발자가 부른 에이전트가 돌아온 직후. 상태를 검토 중으로 바꾸고, 개발자에게 넘길 글을 돌려준다.
+    """개발자가 부른 에이전트가 돌아온 직후. 진행을 검토 중으로 바꾸고, 개발자에게 넘길 글을 돌려준다.
 
     구현이면 결과물 패치를 저장하고 검사 명령을 실행해, 그 결과를 글에 넣는다. 에이전트가 끝나지 않았으면
-    (백그라운드로 불렀거나 끊김) 상태를 바꾸지 않고 None을 돌려준다.
+    (백그라운드로 불렀거나 끊김) 기록을 바꾸지 않고 None을 돌려준다.
     """
     folder = Path(folder)
     if not is_completed:
@@ -652,7 +653,7 @@ def render_backtrack_report(folder, state, number, case, target, choices):
 
 
 def record_git_command(folder, command, stdout):
-    """개발자가 대상 저장소에 git commit, git push, gh pr create를 실행한 직후. git 상태를 보고 이력에 남긴다."""
+    """개발자가 대상 저장소에 git commit, git push, gh pr create를 실행한 직후. 대상 저장소의 git 기록을 보고 이력에 남긴다."""
     folder = Path(folder)
     with CycleLock(folder):
         state = load_state(folder)
@@ -734,7 +735,7 @@ def read_harness_name(folder):
 
 
 def finish(folder, force=False):
-    """사이클을 완료한다. 결과(PR, push, 커밋, 변경 없음)는 이력과 대상 저장소의 상태로 정한다."""
+    """사이클을 완료한다. 결과(PR, push, 커밋, 변경 없음)는 이력과 대상 저장소의 커밋으로 정한다."""
     folder = Path(folder)
     with CycleLock(folder):
         state = load_state(folder)
@@ -755,7 +756,7 @@ def finish(folder, force=False):
 
 
 def stop(folder, decision_content):
-    """./cycle stop의 상태 변경. 상태를 중지로 바꾸고 이력을 남긴다."""
+    """./cycle stop의 기록. 진행을 중지로 바꾸고 이력을 남긴다."""
     with CycleLock(folder):
         state = load_state(folder)
         state["state"] = STATE_STOPPED
@@ -766,7 +767,7 @@ def stop(folder, decision_content):
 # ---------- 다음 할 일 ----------
 
 def describe_next_step(folder):
-    """지금 상태에서 개발자가 할 일 한 줄. 개발자는 record.md를 읽지 않고 이것으로 다음 일을 정한다."""
+    """현재 위치에서 개발자가 할 일 한 줄. 개발자는 record.md를 읽지 않고 이것으로 다음 일을 정한다."""
     folder = Path(folder)
     state = load_state(folder)
     options = read_options(folder)

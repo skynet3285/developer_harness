@@ -8,16 +8,16 @@
 
     대화는 Claude Code 창 하나에서 이어지는 대화다. Claude Code는 이것을 session이라 부르고 session_id로 구분한다.
 
-    사이클의 상태(record.md의 현재 위치와 이력)도 여기서 기록한다. 개발자(LLM)는 record.md를 쓰지 않는다.
-    상태를 바꾸는 규칙은 같은 폴더의 cycle_state.py에 있다. 훅이 하는 일은 아래와 같다.
-    - 개발자가 설계 에이전트나 실행 에이전트를 부르기 직전: 맡길 일의 작업, 단계, 회차, 버전을 정해 기록한다.
+    사이클 기록(record.md의 현재 위치와 이력)도 여기서 쓴다. 개발자(LLM)는 record.md를 쓰지 않는다.
+    사이클 기록을 바꾸는 규칙은 같은 폴더의 cycle_state.py에 있다. 훅이 하는 일은 아래와 같다.
+    - 개발자가 설계 에이전트나 실행 에이전트를 부르기 직전: 맡길 일의 작업, 작업 단계, 회차, 버전을 정해 기록한다.
       같은 일을 다시 맡기면 피드백으로 세고 지시문을 피드백 파일로 남긴다. 설계 작업의 피드백 상한을 넘으면 막고 되돌리라고 알린다.
     - 에이전트가 시작할 때: 읽을 파일과 쓸 파일의 경로를 에이전트에게 넣어 준다. 개발자는 지시문에 경로를 쓰지 않는다.
-    - 에이전트가 돌아온 직후: 상태를 검토 중으로 바꾼다. 구현이면 결과물 패치를 저장하고 검사 명령을 실행해
+    - 에이전트가 돌아온 직후: 진행을 검토 중으로 바꾼다. 구현이면 결과물 패치를 저장하고 검사 명령을 실행해
       그 결과와 다음 할 일을 개발자에게 넘긴다.
     - 개발자가 턴을 마칠 때: 검토 중이던 산출물이 있으면 응답을 기다린다고 적는다.
     - 응답을 기다리는 동안 새 메시지가 들어올 때: 다시 검토 중으로 바꾼다.
-    - 개발자가 대상 저장소에 git commit, git push, gh pr create를 실행한 직후: git 상태를 보고 이력에 남긴다.
+    - 개발자가 대상 저장소에 git commit, git push, gh pr create를 실행한 직후: 대상 저장소의 git 기록을 보고 이력에 남긴다.
       결과물을 승인하기 전의 커밋은 막는다.
     - Claude Code가 열릴 때와 --here로 사이클을 맡을 때: 지금 위치와 다음 할 일을 개발자에게 알린다.
 
@@ -38,7 +38,7 @@
       turn_end, agent_stop 기록의 report에 남긴다. 에이전트가 SubagentHandback 도구로 결과를 돌려주는 경우에는
       그 도구의 message를 report 기록으로 남긴다.
 
-개발자 상태를 아는 법
+사이클 상태를 아는 법
     모델이 생각하거나 긴 글을 만드는 동안에는 훅이 실행되지 않아, 기록이 몇 분씩 없을 수 있다.
     그래서 기록 사이의 시간으로 판단하지 않고, 마지막 기록이 무엇인지로 판단한다.
     턴의 시작이나 도구 호출 뒤에 기록이 없으면 일하는 중이고, 턴의 끝 뒤에 없으면 응답을 기다리는 중이다.
@@ -170,7 +170,7 @@ def read_cycle_state(folder):
     record = folder / "record.md"
     if not record.exists():
         return None
-    match = re.search(r"## 현재 위치\n- .*상태: ([^\n/]+)", record.read_text())
+    match = re.search(r"## 현재 위치\n- .*(?:진행|상태): ([^\n/]+)", record.read_text())
     return match.group(1).strip() if match else None
 
 
@@ -314,7 +314,7 @@ def targets_workspace(command):
 
 
 def check_tool_use(folder, data, tool, tool_input):
-    """도구를 실행하기 직전의 상태 기록. 막아야 하면 그 이유, 아니면 None."""
+    """도구를 실행하기 직전의 기록. 막아야 하면 그 이유, 아니면 None."""
     if tool in AGENT_TOOLS and tool_input.get("subagent_type") in cycle_state.AGENT_TASKS:
         try:
             cycle_state.start_agent(folder, tool_input["subagent_type"], tool_input.get("prompt", ""))
@@ -328,7 +328,7 @@ def check_tool_use(folder, data, tool, tool_input):
 
 
 def record_tool_result(folder, data, tool, tool_input):
-    """도구를 실행한 직후의 상태 기록. 개발자에게 넘길 글이 있으면 돌려준다."""
+    """도구를 실행한 직후의 기록. 개발자에게 넘길 글이 있으면 돌려준다."""
     if tool in AGENT_TOOLS and tool_input.get("subagent_type") in cycle_state.AGENT_TASKS:
         response = data.get("tool_response") if isinstance(data.get("tool_response"), dict) else {}
         return cycle_state.finish_agent(folder, tool_input["subagent_type"], response.get("status") == "completed")
