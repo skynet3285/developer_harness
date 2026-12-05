@@ -41,12 +41,22 @@ UNSET = "(미정)"
 RECENT_ACTION_COUNT = 3
 WATCH_INTERVAL_SECONDS = 2
 
-# 사람을 기다린다는 뜻의 Notification 종류와 status에 보여 줄 세션 상태.
-# 그 밖의 알림(auth_success 등)은 세션 상태를 바꾸지 않는다.
+# 개발자 상태. activity.log의 마지막 기록과 Claude Code 프로세스로 정한다.
+DEVELOPER_WORKING = "일하는 중"
+DEVELOPER_WAITING_REPLY = "응답 기다리는 중"
+DEVELOPER_WAITING_PERMISSION = "권한 확인 기다리는 중"
+DEVELOPER_WAITING_INPUT = "입력 기다리는 중"
+DEVELOPER_API_ERROR = "API 오류"
+DEVELOPER_DISCONNECTED = "끊김"
+DEVELOPER_ENDED = "끝남"
+DEVELOPER_UNKNOWN = "알 수 없음"
+DEVELOPER_NO_RECORD = "기록 없음"
+# 권한 확인이나 입력을 기다린다는 뜻의 Notification 종류와 그때의 개발자 상태.
+# 그 밖의 알림(auth_success 등)은 개발자 상태를 바꾸지 않는다.
 WAITING_NOTIFICATIONS = {
-    "permission_prompt": "권한 대기",
-    "idle_prompt": "입력 대기",
-    "elicitation_dialog": "입력 대기",
+    "permission_prompt": DEVELOPER_WAITING_PERMISSION,
+    "idle_prompt": DEVELOPER_WAITING_INPUT,
+    "elicitation_dialog": DEVELOPER_WAITING_INPUT,
 }
 
 
@@ -74,7 +84,7 @@ def harness_name():
 
 
 def harness_settings():
-    """harness.local.json에 사람이 정한 검토 모드. {"설계 검토": "auto", ...}. 정하지 않은 항목은 없다."""
+    """harness.local.json에 정한 검토 모드. {"설계 검토": "auto", ...}. 정하지 않은 항목은 없다."""
     config = load_harness_config()
     return {
         key: config[config_key]
@@ -244,10 +254,20 @@ WRAP_UP_ACTIONS = ("커밋", "push", "PR")
 OUTCOME_ACTIONS_LAST_FIRST = ("PR", "push", "커밋")
 OUTCOME_NO_CHANGE = "변경 없음"
 # 세부의 마지막 칸(지금 하는 일). record.md 상태에서 정한다.
-NOW_BY_STATE = {"준비": "준비 중", "작성 중": "작성 중", "검토 대기": "검토 중", "사람 대기": "사람 검토 대기"}
+# 상태 이름이 다른 형식("검토 대기", "사람 대기")으로 적힌 record.md도 같은 뜻으로 읽는다.
+NOW_BY_STATE = {
+    "준비": "준비 중",
+    "작성 중": "작성 중",
+    "검토 중": "검토 중",
+    "응답 대기": "검토 기다리는 중",
+    "검토 대기": "검토 중",
+    "사람 대기": "검토 기다리는 중",
+}
 NOW_COMMITTING = "커밋 중"
-NOW_WAITING_APPROVAL = "사람 승인 대기"
-NOW_WAITING_DECISION = "사람 결정 대기"
+NOW_WAITING_APPROVAL = "승인 기다리는 중"
+NOW_WAITING_DECISION = "결정 기다리는 중"
+# 세부의 마지막 칸이 이것으로 끝나면 응답을 기다리는 중이라 노랑으로 칠한다.
+WAITING_SUFFIX = "기다리는 중"
 NOW_STOPPED = "중지"
 # record.md의 버전: "v2", 또는 산출물 파일 이름처럼 회차를 붙인 "r1-v2"
 VERSION_PATTERN = re.compile(r"(?:r\d+-)?v(\d+)")
@@ -260,7 +280,7 @@ def find_last_work_row(history):
 
 
 def is_backtrack_pending(last_row):
-    """되돌림 보고서를 쓰고 사람의 결정을 기다리는 중이다."""
+    """되돌림 보고서를 쓰고 다음 진행의 결정을 기다리는 중이다."""
     return last_row is not None and last_row["action"] == "되돌림"
 
 
@@ -273,8 +293,11 @@ def is_wrapping_up(position, last_row):
 
 
 def find_reached_phase(position, last_row):
-    """진행 표시줄에서 사이클이 와 있는 칸. 완료와 중지는 따지지 않고 현재 위치만으로 정한다. 모르면 None."""
-    if position.get("상태") == "준비":
+    """진행 표시줄에서 사이클이 와 있는 칸. 완료와 중지는 따지지 않고 현재 위치만으로 정한다. 모르면 None.
+
+    작업을 시작하기 전이면 요구사항 정의다. 준비하다가 중지한 사이클도 여기서 멈춘 것으로 본다.
+    """
+    if position.get("상태") == "준비" or (position.get("작업") == "-" and position.get("상태") == "중지"):
         return PHASE_REQUIREMENT
     if position.get("작업") == "설계":
         # 설계 작업에서 되돌리면 요구사항 재검토다.
@@ -332,12 +355,9 @@ def describe_outcome(history):
     return next((action for action in OUTCOME_ACTIONS_LAST_FIRST if action in actions), OUTCOME_NO_CHANGE)
 
 
-def read_feedback_counts(position):
-    """{"개발자": 1, "사람": 0}. 피드백 기록이 없으면 {}."""
-    counts = re.match(r"개발자 (\d+), 사람 (\d+)", position.get("피드백", ""))
-    if not counts:
-        return {}
-    return {"개발자": int(counts.group(1)), "사람": int(counts.group(2))}
+def read_feedback_count(position):
+    """이 회차에 준 피드백 수. "피드백: 3"이면 3. 두 쪽으로 나눠 센 형식("개발자 2, 사람 1")은 합친 수. 없으면 0."""
+    return sum(int(number) for number in re.findall(r"\d+", position.get("피드백", "")))
 
 
 def describe_progress(position, history):
@@ -422,8 +442,8 @@ def is_claude_running(pid):
     return True
 
 
-def session_state(entries):
-    """activity.log의 마지막 기록으로 판단한 세션 상태와, 그 기록. 기록이 없으면 ("기록 없음", None).
+def developer_state(entries):
+    """activity.log의 마지막 기록으로 판단한 개발자 상태와, 그 기록. 기록이 없으면 (기록 없음, None).
 
     모델이 생각하거나 긴 글을 만드는 동안에는 기록이 몇 분씩 없을 수 있어, 기록 사이의 시간으로는 판단하지 않는다.
     """
@@ -432,22 +452,22 @@ def session_state(entries):
         if e["event"] != "notification" or e.get("detail") in WAITING_NOTIFICATIONS
     ]
     if not meaningful:
-        return "기록 없음", None
+        return DEVELOPER_NO_RECORD, None
     last = meaningful[-1]
     if last["event"] == "session_end":
-        return "세션 끝남", last
+        return DEVELOPER_ENDED, last
     pid = last.get("pid")
     if pid is None:
-        return "알 수 없음", last
+        return DEVELOPER_UNKNOWN, last
     if not is_claude_running(pid):
-        return "비정상 종료", last
+        return DEVELOPER_DISCONNECTED, last
     if last["event"] == "turn_end":
-        return "사람 차례", last
+        return DEVELOPER_WAITING_REPLY, last
     if last["event"] == "notification":
         return WAITING_NOTIFICATIONS[last["detail"]], last
     if last["event"] == "turn_error":
-        return "API 오류", last
-    return "일하는 중", last
+        return DEVELOPER_API_ERROR, last
+    return DEVELOPER_WORKING, last
 
 
 # ---------- 출력 ----------
@@ -466,18 +486,20 @@ PHASE_STYLES = {
     PHASE_STOPPED: ("red",),
 }
 
-# 세션 상태마다 앞에 붙이는 표시와 색. systemctl status의 ●처럼 한눈에 보이게 한다.
-SESSION_MARKS = {
-    "일하는 중": ("●", ("green",)),
-    "사람 차례": ("●", ("yellow",)),
-    "권한 대기": ("●", ("yellow", "bold")),
-    "입력 대기": ("●", ("yellow", "bold")),
-    "API 오류": ("●", ("red", "bold")),
-    "비정상 종료": ("✕", ("red", "bold")),
-    "세션 끝남": ("○", ("dim",)),
-    "알 수 없음": ("○", ("dim",)),
-    "기록 없음": ("○", ("dim",)),
+# 개발자 상태마다 앞에 붙이는 표시와 색. systemctl status의 ●처럼 한눈에 보이게 한다.
+DEVELOPER_MARKS = {
+    DEVELOPER_WORKING: ("●", ("green",)),
+    DEVELOPER_WAITING_REPLY: ("●", ("yellow",)),
+    DEVELOPER_WAITING_PERMISSION: ("●", ("yellow", "bold")),
+    DEVELOPER_WAITING_INPUT: ("●", ("yellow", "bold")),
+    DEVELOPER_API_ERROR: ("●", ("red", "bold")),
+    DEVELOPER_DISCONNECTED: ("✕", ("red", "bold")),
+    DEVELOPER_ENDED: ("○", ("dim",)),
+    DEVELOPER_UNKNOWN: ("○", ("dim",)),
+    DEVELOPER_NO_RECORD: ("○", ("dim",)),
 }
+# status 목록에서 개발자 칸의 폭. 가장 긴 값("권한 확인 기다리는 중")에 두 칸을 더했다.
+DEVELOPER_COLUMN_WIDTH = 23
 
 # 일하는 중인데 도구 실행이 이만큼 없으면, 생각하거나 긴 글을 만드는 중일 수 있다고 덧붙인다.
 QUIET_HINT_AFTER_SECONDS = 60
@@ -514,27 +536,26 @@ def paint_phase(phase):
 
 
 def paint_detail(progress, position):
-    """세부. 사람을 기다리면 노랑. 피드백이 상한까지 1번 남으면 노랑 ⚠, 다 쓰면 빨강 ⚠를 붙인다."""
+    """세부. 응답을 기다리면 노랑. 피드백이 상한까지 1번 남으면 노랑 ⚠, 다 쓰면 빨강 ⚠를 붙인다."""
     detail = progress["detail"]
-    is_waiting_for_human = detail.rsplit(SEGMENT_SEPARATOR, 1)[-1].startswith("사람")
-    text = paint(detail, "yellow") if is_waiting_for_human else detail
+    is_waiting = detail.endswith(WAITING_SUFFIX)
+    text = paint(detail, "yellow") if is_waiting else detail
     if not progress["is_feedback_limited"]:
         return text
-    highest_count = max(read_feedback_counts(position).values(), default=0)
-    if highest_count >= FEEDBACK_LIMIT:
+    feedback_count = read_feedback_count(position)
+    if feedback_count >= FEEDBACK_LIMIT:
         return text + " " + paint("⚠", "red", "bold")
-    if highest_count == FEEDBACK_LIMIT - 1:
+    if feedback_count == FEEDBACK_LIMIT - 1:
         return text + " " + paint("⚠", "yellow", "bold")
     return text
 
 
 def describe_feedback_left(position):
-    """"개발자 1번 남음". 이 회차에 받은 피드백이 있는 쪽만 쓴다. 없으면 빈 문자열."""
-    return " · ".join(
-        f"{who} {max(FEEDBACK_LIMIT - count, 0)}번 남음"
-        for who, count in read_feedback_counts(position).items()
-        if count > 0
-    )
+    """"1번 남음". 이 회차에 받은 피드백이 없으면 빈 문자열."""
+    feedback_count = read_feedback_count(position)
+    if feedback_count == 0:
+        return ""
+    return f"{max(FEEDBACK_LIMIT - feedback_count, 0)}번 남음"
 
 
 def paint_steps(progress):
@@ -556,14 +577,14 @@ def paint_steps(progress):
     return paint(" ─ ", "dim").join(steps)
 
 
-def session_mark(session):
-    mark, styles = SESSION_MARKS.get(session, ("○", ("dim",)))
+def developer_mark(developer):
+    mark, styles = DEVELOPER_MARKS.get(developer, ("○", ("dim",)))
     return paint(mark, *styles)
 
 
-def paint_session(session):
-    _, styles = SESSION_MARKS.get(session, ("○", ("dim",)))
-    return paint(session, *styles)
+def paint_developer(developer):
+    _, styles = DEVELOPER_MARKS.get(developer, ("○", ("dim",)))
+    return paint(developer, *styles)
 
 
 def first_requirement_line(name):
@@ -620,13 +641,13 @@ def list_lines():
     cycles.sort(reverse=True)
     name_header = "사이클"
     name_width = max(display_width(n) for n in [name_header, *names]) + 2
-    lines = [paint("  " + pad(name_header, name_width) + pad("세션", 14) + pad("상태", 16) + "세부", "dim")]
+    lines = [paint("  " + pad(name_header, name_width) + pad("개발자", DEVELOPER_COLUMN_WIDTH) + pad("상태", 16) + "세부", "dim")]
     for _, name, position, progress in cycles:
-        session, _ = session_state(read_activity(name))
+        developer, _ = developer_state(read_activity(name))
         lines.append(
-            session_mark(session) + " "
+            developer_mark(developer) + " "
             + pad(paint(name, "bold"), name_width)
-            + pad(paint_session(session), 14)
+            + pad(paint_developer(developer), DEVELOPER_COLUMN_WIDTH)
             + pad(paint_phase(progress["phase"]), 16)
             + paint_detail(progress, position)
         )
@@ -642,8 +663,8 @@ def describe_action(action):
     return description + paint(f" · {target}", "dim") if target else description
 
 
-def describe_session_evidence(last):
-    """세션 상태를 판단한 근거. "프로세스 996003 · 02:20:13 기록"."""
+def describe_developer_evidence(last):
+    """개발자 상태를 판단한 근거. "프로세스 996003 · 02:20:13 기록"."""
     if last is None or last.get("pid") is None:
         return ""
     return paint(f" · 프로세스 {last['pid']} · {parse_time(last['time']):%H:%M:%S} 기록", "dim")
@@ -654,14 +675,14 @@ def detail_lines(name):
     progress = describe_progress(position, read_history(text))
     entries = read_activity(name)
     now = datetime.datetime.now()
-    session, last = session_state(entries)
+    developer, last = developer_state(entries)
     label_width = display_width("피드백 상한")
 
     def field(label, value):
         return "  " + paint(pad_left(label, label_width), "dim") + "  " + value
 
     lines = [
-        session_mark(session) + " " + paint(name, "bold"),
+        developer_mark(developer) + " " + paint(name, "bold"),
         "  " + first_requirement_line(name),
         "",
         field("상태", paint_phase(progress["phase"])),
@@ -672,7 +693,7 @@ def detail_lines(name):
     if feedback_left and progress["is_feedback_limited"]:
         lines.append(field("피드백 상한", feedback_left))
     lines += [
-        field("세션", paint_session(session) + describe_session_evidence(last)),
+        field("개발자", paint_developer(developer) + describe_developer_evidence(last)),
         field("대상", f"{options.get('대상 저장소', UNSET)} ({options.get('브랜치', UNSET)})"),
         field("검토", f"설계 {options.get('설계 검토', '-')} · 결과 {options.get('결과 검토', '-')}"),
         "",
@@ -711,7 +732,7 @@ def detail_lines(name):
     if tool_entries:
         quiet_seconds = (now - parse_time(tool_entries[-1]["time"])).total_seconds()
         footer = f"마지막 도구 실행 {format_elapsed(quiet_seconds)} 전"
-        if session == "일하는 중" and quiet_seconds >= QUIET_HINT_AFTER_SECONDS:
+        if developer == DEVELOPER_WORKING and quiet_seconds >= QUIET_HINT_AFTER_SECONDS:
             footer += " · 생각하거나 긴 글을 만드는 동안에는 도구 실행이 몇 분씩 없을 수 있습니다"
         lines += ["", paint(footer, "dim")]
     return lines
@@ -775,7 +796,7 @@ def command_start(args):
     elif args.req:
         requirement = args.req.strip()
     else:
-        requirement = "(주지 않음. 개발자가 사이클 이름으로 초안을 써서 사람에게 확인받는다.)"
+        requirement = "(주지 않음. 개발자가 사이클 이름으로 초안을 써서 확인받는다.)"
     repo = f"workspace/{args.repo}" if args.repo else UNSET
     branch = args.branch or UNSET
     design_code, design_source = resolve_review_mode("설계 검토", args.design_review)
@@ -805,12 +826,12 @@ def command_start(args):
         f"- 결과 검토: {result_review}\n"
         f"- 검사 명령: {UNSET}\n\n"
         f"## 현재 위치\n"
-        f"- 작업: - / 단계: - / 회차: - / 버전: - / 피드백: 개발자 0, 사람 0 / 상태: 준비\n\n"
+        f"- 작업: - / 단계: - / 회차: - / 버전: - / 피드백: 0 / 상태: 준비\n\n"
         f"## 이력\n"
         f"| 시각 | 작업 | 버전 | 일 | 누가 | 내용 |\n"
         f"|---|---|---|---|---|---|\n"
     )
-    record_path(folder_name).write_text(append_history(record, "-", "-", "시작", "사람", "./cycle start"))
+    record_path(folder_name).write_text(append_history(record, "-", "-", "시작", "./cycle", "./cycle start"))
     print(f"사이클을 만들었습니다: cycles/{folder_name}/")
     print(f"검토 모드: 설계 {design_review}({design_source}) · 결과 {result_review}({result_source})")
     ensure_monitor_registration()
@@ -877,7 +898,7 @@ def command_stop(args):
 
     stopped_at = describe_place(position, read_history(text))
     cycle_state.stop(CYCLES / name, f"{stopped_at}에서 중지")
-    print("사이클을 중지했습니다. 실행 중인 Claude Code 세션은 다음 도구를 실행하려는 순간 멈춥니다.")
+    print("사이클을 중지했습니다. 일하던 개발자는 다음 도구를 실행하려는 순간 멈춥니다.")
 
     repo = HARNESS / options.get("대상 저장소", UNSET)
     start_commit = options.get("시작 커밋", UNSET)
@@ -906,7 +927,7 @@ def command_stop(args):
         decision = f"대상 저장소를 시작 커밋 {start_commit[:7]}으로 되돌림"
     else:
         decision = "대상 저장소를 그대로 둠"
-    text = append_history(record_path(name).read_text(), "-", "-", "중지", "사람", decision)
+    text = append_history(record_path(name).read_text(), "-", "-", "중지", "./cycle", decision)
     record_path(name).write_text(text)
     print(decision + ". 변경은 stopped.patch에 남아 있습니다.")
 
@@ -951,8 +972,8 @@ def command_next(args):
 
 
 def print_here_notice(name):
-    """--here: 새 세션을 열지 않고, 이 명령을 실행한 Claude Code 세션이 사이클을 맡는다. 연결은 훅이 한다."""
-    print(f"이 세션이 사이클 {name}을 맡습니다. .claude/skills/cycle/SKILL.md의 절차를 입력 cycles/{name}으로 따릅니다.")
+    """--here: Claude Code를 새로 열지 않고, 이 명령을 실행한 개발자가 사이클을 맡는다. 연결은 훅이 한다."""
+    print(f"이 개발자가 사이클 {name}을 맡습니다. .claude/skills/cycle/SKILL.md의 절차를 입력 cycles/{name}으로 따릅니다.")
 
 
 def command_resume(args):
@@ -981,7 +1002,7 @@ def main():
     start.add_argument("--design-review", choices=REVIEW_MODES, help="설계 검토 모드. 없으면 하네스 설정, 그것도 없으면 기본값")
     start.add_argument("--result-review", choices=REVIEW_MODES, help="결과 검토 모드. 없으면 하네스 설정, 그것도 없으면 기본값")
     start.add_argument("--no-launch", action="store_true", help="사이클 폴더만 만들고 Claude Code는 열지 않는다")
-    start.add_argument("--here", action="store_true", help="새 세션을 열지 않고, 이 명령을 실행한 Claude Code 세션이 사이클을 맡는다")
+    start.add_argument("--here", action="store_true", help="Claude Code를 새로 열지 않고, 이 명령을 실행한 개발자가 사이클을 맡는다")
     start.set_defaults(handler=command_start)
 
     status = commands.add_parser("status", help="사이클 상태를 본다")
@@ -999,7 +1020,7 @@ def main():
 
     resume = commands.add_parser("resume", help="끊긴 사이클을 이어 간다")
     resume.add_argument("name", help="사이클 폴더 이름(2026-12-03-0527_coupon) 또는 이름(coupon). 이름이면 그 이름의 가장 최근 사이클")
-    resume.add_argument("--here", action="store_true", help="새 세션을 열지 않고, 이 명령을 실행한 Claude Code 세션이 사이클을 맡는다")
+    resume.add_argument("--here", action="store_true", help="Claude Code를 새로 열지 않고, 이 명령을 실행한 개발자가 사이클을 맡는다")
     resume.set_defaults(handler=command_resume)
 
     cycle_help = "사이클 폴더 이름 또는 이름. 이름이면 그 이름의 가장 최근 사이클"
@@ -1009,7 +1030,7 @@ def main():
     prepare.add_argument("--repo", help="workspace/ 안의 대상 저장소 이름")
     prepare.add_argument("--clone", metavar="주소", help="대상 저장소가 workspace/에 없을 때 clone할 주소")
     prepare.add_argument("--branch", help="일할 브랜치. 없으면 지금 커밋에서 만든다")
-    prepare.add_argument("--req", help="사람이 확인한 요구사항")
+    prepare.add_argument("--req", help="확인받은 요구사항")
     prepare.add_argument("--req-file", help="요구사항을 읽을 파일")
     prepare.add_argument("--check", help="검사 명령. 없으면 확정 설계의 \"검사 명령\" 절을 쓴다")
     prepare.set_defaults(handler=command_prepare)

@@ -19,7 +19,7 @@ from pathlib import Path
 SOURCE = Path(__file__).resolve().parent.parent
 SESSION_ID = "session-1"
 # 테스트를 실행한 셸에서 물려받으면 안 되는 환경 변수. Claude Code 안에서 테스트를 돌리면 CLAUDE_PID가
-# 그 세션의 프로세스를 가리켜, 가짜 세션의 기록이 살아 있는 실제 세션의 것으로 보인다.
+# 그 Claude Code의 프로세스를 가리켜, 가짜 대화의 기록이 살아 있는 실제 Claude Code의 것으로 보인다.
 INHERITED_SESSION_VARIABLES = ("CLAUDE_PID", "CYCLE_NAME", "CYCLE_HARNESS")
 REPO = "demo"
 CHECK_COMMAND = "python3 -c \"print('검사 통과')\""
@@ -159,14 +159,15 @@ class FullCycleTest(CycleTestCase):
         self.assertIn("brief.md", context)
         self.write_design(1)
         self.assertIn("검토", h.agent_returns("design-agent"))
-        self.assertIn("상태: 검토 대기", h.position())
+        self.assertIn("상태: 검토 중", h.position())
 
-        # 수동 검토: 사람이 피드백을 준다.
+        # 수동 검토: 턴을 마치면 응답을 기다리고, 응답이 오면 다시 검토한다.
         h.hook("Stop")
-        self.assertIn("상태: 사람 대기", h.position())
+        self.assertIn("상태: 응답 대기", h.position())
         h.hook("UserPromptSubmit", prompt="범위를 줄여 주세요")
+        self.assertIn("상태: 검토 중", h.position())
         self.assertIsNone(h.call_agent("design-agent", "범위를 줄여 주세요"))
-        self.assertIn("버전: v2 / 피드백: 개발자 0, 사람 1", h.position())
+        self.assertIn("버전: v2 / 피드백: 1", h.position())
         self.assertEqual((h.folder / "design" / "r1-v1.feedback.md").read_text(), "범위를 줄여 주세요\n")
         context = h.hook("SubagentStart", agent_type="design-agent", agent_id="a2")["additionalContext"]
         self.assertIn("design/r1-v2.md", context)
@@ -213,9 +214,9 @@ class FullCycleTest(CycleTestCase):
         self.assertEqual(actions, [
             ("-", "준비", "개발자"),
             ("설계", "작성", "설계 에이전트"),
-            ("설계", "피드백", "사람"),
+            ("설계", "피드백", "개발자"),
             ("설계", "작성", "설계 에이전트"),
-            ("설계", "승인", "사람"),
+            ("설계", "승인", "개발자"),
             ("실행", "작성", "실행 에이전트"),
             ("실행", "작성", "실행 에이전트"),
             ("실행", "승인", "개발자"),
@@ -227,29 +228,44 @@ class FullCycleTest(CycleTestCase):
 
 class FeedbackLimitTest(CycleTestCase):
     def test_limit_blocks_agent_and_backtrack_starts_next_round(self):
+        """개발자가 혼자 준 피드백도, 응답을 받아 준 피드백도 같은 수로 센다. 합쳐서 5번이 상한이다."""
         h = self.prepared()
         h.call_agent("design-agent", "설계")
         for version in range(1, 7):
             self.write_design(version)
             h.agent_returns("design-agent")
+            if version % 2 == 0:
+                h.hook("Stop")
+                h.hook("UserPromptSubmit", prompt=f"응답 {version}")
             reason = h.call_agent("design-agent", f"피드백 {version}")
             if version <= 5:
                 self.assertIsNone(reason)
         self.assertIn("되돌", reason)
-        self.assertIn("버전: v6 / 피드백: 개발자 5, 사람 0", h.position())
+        self.assertIn("버전: v6 / 피드백: 5", h.position())
+        self.assertIn("1번 남음", self.status_after_feedback(h, 4))
 
         h.cycle("backtrack", "greeting")
         report = (h.folder / "backtrack" / "1.md").read_text()
         self.assertIn("요구사항 재검토", report)
-        self.assertIn("피드백 5", report)
-        self.assertIn("상태: 사람 대기", h.position())
+        self.assertIn("- 피드백: 5번", report)
+        self.assertIn("상태: 응답 대기", h.position())
+        self.assertIn("결정 기다리는 중", h.cycle("status").stdout)
 
-        # 사람이 결정하고 설계 에이전트를 다시 부르면 2회차가 시작된다.
+        # 다음 진행이 정해져 설계 에이전트를 다시 부르면 2회차가 시작된다.
         h.hook("UserPromptSubmit", prompt="브리프를 보완해서 다시")
         self.assertIsNone(h.call_agent("design-agent", "다시 설계"))
-        self.assertIn("작업: 설계 / 단계: - / 회차: 2 / 버전: v1 / 피드백: 개발자 0, 사람 0", h.position())
+        self.assertIn("작업: 설계 / 단계: - / 회차: 2 / 버전: v1 / 피드백: 0", h.position())
         self.assertIn("backtrack/1.md", h.hook("SubagentStart", agent_type="design-agent", agent_id="b")["additionalContext"])
-        self.assertIn(("설계", "v1", "결정", "사람"), h.actions())
+        self.assertIn(("설계", "v1", "결정", "개발자"), h.actions())
+
+    def status_after_feedback(self, h, feedback_count):
+        """record.md의 피드백 수만 바꿔 본 ./cycle status 사이클 화면."""
+        record = h.record()
+        (h.folder / "record.md").write_text(re.sub(r"피드백: \d+", f"피드백: {feedback_count}", record, count=1))
+        try:
+            return h.cycle("status", "greeting").stdout
+        finally:
+            (h.folder / "record.md").write_text(record)
 
 
 class ExecutionFeedbackTest(CycleTestCase):
@@ -268,7 +284,7 @@ class ExecutionFeedbackTest(CycleTestCase):
             h.write(f"results/r1-v{version}.md", "# 결과물\n")
             h.agent_returns("execution-agent")
             self.assertIsNone(h.call_agent("execution-agent", f"피드백 {version}"))
-        self.assertIn("버전: v9 / 피드백: 개발자 8, 사람 0", h.position())
+        self.assertIn("버전: v9 / 피드백: 8", h.position())
         self.assertNotIn("⚠", h.cycle("status", "greeting").stdout)
 
 
@@ -276,6 +292,13 @@ class GuardTest(CycleTestCase):
     def test_execution_needs_approved_design(self):
         h = self.prepared()
         self.assertIn("확정 설계", h.call_agent("execution-agent"))
+
+    def test_cycle_stopped_while_preparing_shows_requirement_step(self):
+        h = self.prepared()
+        h.cycle("stop", "greeting", "--yes")
+        status = h.cycle("status", "greeting").stdout
+        self.assertIn("요구사항 정의 ✕", status)
+        self.assertRegex(h.cycle("status").stdout, r"중지\s+중지")
 
     def test_stopped_cycle_keeps_state(self):
         h = self.prepared()
@@ -286,17 +309,31 @@ class GuardTest(CycleTestCase):
         self.assertIn("이미 중지", h.cycle("finish", "greeting", check=False).stderr)
 
     def test_record_without_state_file_is_read(self):
-        """state.json이 없는 사이클(개발자가 record.md를 쓰던 사이클)도 현재 위치로 이어 간다."""
+        """state.json이 없는 사이클도 현재 위치로 이어 간다. 피드백을 두 쪽으로 나눠 적은 형식은 합쳐 센다."""
         h = self.prepared()
         (h.folder / "state.json").unlink()
         record = h.record().replace(
-            "작업: - / 단계: - / 회차: - / 버전: - / 피드백: 개발자 0, 사람 0 / 상태: 준비",
-            "작업: 설계 / 단계: - / 회차: 1 / 버전: v2 / 피드백: 개발자 1, 사람 0 / 상태: 검토 대기",
+            "작업: - / 단계: - / 회차: - / 버전: - / 피드백: 0 / 상태: 준비",
+            "작업: 설계 / 단계: - / 회차: 1 / 버전: v3 / 피드백: 개발자 1, 사람 1 / 상태: 검토 대기",
         )
         (h.folder / "record.md").write_text(record)
-        self.write_design(2)
+        self.write_design(3)
         self.assertIsNone(h.call_agent("design-agent", "한 번 더"))
-        self.assertIn("버전: v3 / 피드백: 개발자 2, 사람 0", h.position())
+        self.assertIn("버전: v4 / 피드백: 3 / 상태: 작성 중", h.position())
+
+    def test_state_file_in_old_format_is_read(self):
+        """피드백을 두 쪽으로 나눠 세고 상태가 "사람 대기"인 state.json도 지금 형식으로 읽는다."""
+        h = self.prepared()
+        h.call_agent("design-agent", "설계")
+        self.write_design(1)
+        h.agent_returns("design-agent")
+        state = json.loads((h.folder / "state.json").read_text())
+        state.update(feedback={"developer": 2, "human": 2}, state="사람 대기", has_human_replied=False)
+        (h.folder / "state.json").write_text(json.dumps(state, ensure_ascii=False))
+        h.hook("UserPromptSubmit", prompt="고쳐 주세요")
+        self.assertIn("피드백: 4 / 상태: 검토 중", h.position())
+        self.assertIsNone(h.call_agent("design-agent", "고쳐 주세요"))
+        self.assertIn("피드백: 5", h.position())
 
     def test_ask_rules_confirm_only_push_and_pr(self):
         """`*`는 앞부분 일치라, `./cycle pr*`처럼 쓰면 `./cycle prepare`도 확인 창을 띄운다."""
@@ -313,9 +350,8 @@ class GuardTest(CycleTestCase):
                         "./cycle finish cycle-a", "git status", "git -C workspace/shop commit -m x"):
             self.assertFalse(asks(command), command)
 
-
     def test_sandbox_session_is_not_the_running_claude_session(self):
-        """활동 기록의 프로세스는 테스트 프로세스다. 테스트를 실행한 Claude Code 세션이 아니다."""
+        """활동 기록의 프로세스는 테스트 프로세스다. 테스트를 실행한 Claude Code가 아니다."""
         h = self.prepared()
         h.call_agent("design-agent", "설계")
         entries = [json.loads(line) for line in (h.folder / "activity.log").read_text().splitlines()]

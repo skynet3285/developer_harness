@@ -2,32 +2,34 @@
 """작업 사이클 훅.
 
 하는 일
-    Claude Code 세션이 사이클을 진행하는 동안, 그 사이클의 activity.log에 활동(세션과 턴의 시작과 끝, 도구 호출,
-    에이전트 시작과 끝)을 남긴다. ./cycle status는 이 기록을 읽어 보여 준다. 사이클이 중지되면 그 세션의 도구
-    실행을 막아 멈추게 한다. 사이클을 진행하지 않는 세션에서는 아무것도 하지 않는다.
+    개발자가 사이클을 진행하는 동안, 그 사이클의 activity.log에 활동(Claude Code의 시작과 끝, 턴의 시작과 끝,
+    도구 호출, 에이전트 시작과 끝)을 남긴다. ./cycle status는 이 기록을 읽어 보여 준다. 사이클이 중지되면 그 대화의
+    도구 실행을 막아 멈추게 한다. 사이클을 진행하지 않는 대화에서는 아무것도 하지 않는다.
+
+    대화는 Claude Code 창 하나에서 이어지는 대화다. Claude Code는 이것을 session이라 부르고 session_id로 구분한다.
 
     사이클의 상태(record.md의 현재 위치와 이력)도 여기서 기록한다. 개발자(LLM)는 record.md를 쓰지 않는다.
     상태를 바꾸는 규칙은 같은 폴더의 cycle_state.py에 있다. 훅이 하는 일은 아래와 같다.
     - 개발자가 설계 에이전트나 실행 에이전트를 부르기 직전: 맡길 일의 작업, 단계, 회차, 버전을 정해 기록한다.
       같은 일을 다시 맡기면 피드백으로 세고 지시문을 피드백 파일로 남긴다. 설계 작업의 피드백 상한을 넘으면 막고 되돌리라고 알린다.
     - 에이전트가 시작할 때: 읽을 파일과 쓸 파일의 경로를 에이전트에게 넣어 준다. 개발자는 지시문에 경로를 쓰지 않는다.
-    - 에이전트가 돌아온 직후: 상태를 검토 대기로 바꾼다. 구현이면 결과물 패치를 저장하고 검사 명령을 실행해
+    - 에이전트가 돌아온 직후: 상태를 검토 중으로 바꾼다. 구현이면 결과물 패치를 저장하고 검사 명령을 실행해
       그 결과와 다음 할 일을 개발자에게 넘긴다.
-    - 개발자가 턴을 마칠 때: 검토할 산출물이 있으면 사람을 기다린다고 적는다.
-    - 사람이 메시지를 입력할 때: 다음 피드백과 승인을 사람의 것으로 센다.
+    - 개발자가 턴을 마칠 때: 검토 중이던 산출물이 있으면 응답을 기다린다고 적는다.
+    - 응답을 기다리는 동안 새 메시지가 들어올 때: 다시 검토 중으로 바꾼다.
     - 개발자가 대상 저장소에 git commit, git push, gh pr create를 실행한 직후: git 상태를 보고 이력에 남긴다.
       결과물을 승인하기 전의 커밋은 막는다.
-    - 세션이 열릴 때와 --here로 사이클을 맡을 때: 지금 위치와 다음 할 일을 개발자에게 알린다.
+    - Claude Code가 열릴 때와 --here로 사이클을 맡을 때: 지금 위치와 다음 할 일을 개발자에게 알린다.
 
 언제 실행되나
     .claude/settings.json에 등록되어 있어, Claude Code가 아래 때마다 이 스크립트를 실행한다.
-    - 세션이 열릴 때(SessionStart), 닫힐 때(SessionEnd): 세션의 시작과 끝을 기록한다.
-    - 사람이 메시지를 입력할 때(UserPromptSubmit): 아래 "경우 2"의 연결을 풀고, 턴의 시작을 기록한다.
+    - Claude Code가 열릴 때(SessionStart), 닫힐 때(SessionEnd): 그 시작과 끝을 기록한다.
+    - 새 메시지가 들어올 때(UserPromptSubmit): 아래 "경우 2"의 연결을 풀고, 턴의 시작을 기록한다.
     - 도구를 실행하기 직전(PreToolUse): 사이클이 중지되었으면 막고, 아니면 도구 호출을 기록한다.
     - Bash와 Agent 도구를 실행한 직후(PostToolUse): 아래 "경우 2"의 연결을 만들고, git 명령과 에이전트의 결과를 기록한다.
     - 서브에이전트가 시작하고 끝날 때(SubagentStart, SubagentStop): 실행 중인 에이전트를 기록한다.
     - 개발자가 답을 마쳤을 때(Stop), API 오류로 턴이 끝났을 때(StopFailure): 턴의 끝을 기록한다.
-    - 사람을 기다린다는 알림이 뜰 때(Notification): 권한 확인이나 입력을 기다린다고 기록한다.
+    - 권한 확인이나 입력을 기다린다는 알림이 뜰 때(Notification): 권한 확인이나 입력을 기다린다고 기록한다.
 
 지금 하는 일과 보고
     모델이 이미 쓰는 글을 받아 적어, 토큰을 더 쓰지 않고 진행을 보여 준다.
@@ -36,35 +38,35 @@
       turn_end, agent_stop 기록의 report에 남긴다. 에이전트가 SubagentHandback 도구로 결과를 돌려주는 경우에는
       그 도구의 message를 report 기록으로 남긴다.
 
-세션이 살아 있는지 아는 법
+개발자 상태를 아는 법
     모델이 생각하거나 긴 글을 만드는 동안에는 훅이 실행되지 않아, 기록이 몇 분씩 없을 수 있다.
     그래서 기록 사이의 시간으로 판단하지 않고, 마지막 기록이 무엇인지로 판단한다.
-    턴의 시작이나 도구 호출 뒤에 기록이 없으면 일하는 중이고, 턴의 끝이나 알림 뒤에 없으면 사람 차례다.
-    기록마다 Claude Code 프로세스의 ID(pid)를 함께 남긴다. 세션 끝 기록 없이 그 프로세스가 사라졌으면
-    비정상 종료다. SIGTERM, SIGINT, SIGHUP으로 끝나면 SessionEnd가 실행되고, SIGKILL로 끝나면 실행되지 않는다.
+    턴의 시작이나 도구 호출 뒤에 기록이 없으면 일하는 중이고, 턴의 끝 뒤에 없으면 응답을 기다리는 중이다.
+    기록마다 Claude Code 프로세스의 ID(pid)를 함께 남긴다. Claude Code 끝 기록 없이 그 프로세스가 사라졌으면
+    끊김이다. SIGTERM, SIGINT, SIGHUP으로 끝나면 SessionEnd가 실행되고, SIGKILL로 끝나면 실행되지 않는다.
 
 activity.log가 커지면
     logrotate처럼 돌린다. MAX_LOG_BYTES를 넘으면 activity.log → activity.log.1 → .2 → .3으로 밀고,
     가장 오래된 것은 지운다. 새 activity.log의 맨 앞에는 아직 끝나지 않은 에이전트의 시작 기록을 옮겨 적어,
     activity.log 하나만 읽어도 실행 중인 에이전트를 알 수 있게 한다.
 
-이 세션이 어느 사이클을 진행하는지 아는 법
+이 대화가 어느 사이클을 진행하는지 아는 법
     사이클을 시작한 방법에 따라 두 경우가 있다.
 
-    경우 1. 사람이 터미널에서 ./cycle start <이름> 또는 ./cycle resume <이름>을 실행했다.
+    경우 1. 터미널에서 ./cycle start <이름> 또는 ./cycle resume <이름>을 실행했다.
         ./cycle이 Claude Code를 새로 열면서 환경 변수 CYCLE_NAME=<사이클 폴더 이름>과 CYCLE_HARNESS=<하네스 경로>를 넘긴다.
-        이 세션에서 실행되는 훅은 모두 이 값을 받으므로, CYCLE_NAME이 곧 사이클 폴더 이름이다(cycles/<시작 시각>_<이름>).
-        환경 변수는 자식 프로세스에 그대로 전해진다. 그래서 이 세션에서 다른 하네스의 Claude Code를 띄우면
-        그 세션도 CYCLE_NAME을 받는다. CYCLE_HARNESS가 이 훅의 하네스와 다르면 CYCLE_NAME을 무시해,
+        이 Claude Code에서 실행되는 훅은 모두 이 값을 받으므로, CYCLE_NAME이 곧 사이클 폴더 이름이다(cycles/<시작 시각>_<이름>).
+        환경 변수는 자식 프로세스에 그대로 전해진다. 그래서 이 Claude Code에서 다른 하네스의 Claude Code를 띄우면
+        그쪽도 CYCLE_NAME을 받는다. CYCLE_HARNESS가 이 훅의 하네스와 다르면 CYCLE_NAME을 무시해,
         다른 하네스의 같은 이름 사이클에 기록하지 않는다. CYCLE_HARNESS가 없으면 이 하네스의 사이클로 본다.
 
-    경우 2. 이미 열려 있는 Claude Code 세션에서 대화로 사이클을 시작했다.
+    경우 2. 이미 열려 있는 Claude Code의 대화에서 사이클을 시작했다.
         개발자가 cycle-control 스킬에 따라 ./cycle start <이름> --here를 실행한다(이어 갈 때는 resume).
-        --here는 새 세션을 열지 않으므로 이 세션에는 CYCLE_NAME이 없다.
-        그래서 그 명령이 끝난 직후 이 스크립트가 이 세션의 ID를 그 사이클 폴더의 session 파일에 적어 둔다.
-        이후로는 이 세션의 ID가 적힌 사이클을 찾는다.
-        사이클이 끝나거나 중지된 뒤 사람이 새 메시지를 입력하면 session 파일을 지운다.
-        그러면 이 세션은 사이클과 상관없는 보통 세션으로 돌아간다.
+        --here는 Claude Code를 새로 열지 않으므로 이 대화에는 CYCLE_NAME이 없다.
+        그래서 그 명령이 끝난 직후 이 스크립트가 이 대화의 ID(session_id)를 그 사이클 폴더의 session 파일에 적어 둔다.
+        이후로는 이 대화의 ID가 적힌 사이클을 찾는다.
+        사이클이 끝나거나 중지된 뒤 새 메시지가 들어오면 session 파일을 지운다.
+        그러면 이 대화는 사이클과 상관없는 보통 대화로 돌아간다.
 """
 
 import datetime
@@ -126,7 +128,7 @@ HERE_COMMAND = re.compile(r"^\s*(?:cd\s+\S+\s*&&\s*)?\./cycle\s+(?:start|resume)
 # 사이클 폴더 이름 "<시작 시각>_<이름>". ./cycle의 FOLDER_NAME_PATTERN과 같다.
 FOLDER_NAME_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{4}_(.+)$")
 
-# 사람이 입력한 것이 아닌데 UserPromptSubmit으로 들어오는 메시지의 시작 부분.
+# 대화창에 입력한 것이 아닌데 UserPromptSubmit으로 들어오는 메시지의 시작 부분.
 # 서브에이전트의 결과 보고, 백그라운드 task 알림이 이렇게 들어온다. 이것으로는 연결을 풀지 않는다.
 SYSTEM_PROMPT_PREFIXES = ("<agent-message", "<task-notification")
 
@@ -173,7 +175,7 @@ def read_cycle_state(folder):
 
 
 def bound_cycles(cycles, session_id):
-    """"경우 2"로 이 세션과 연결된 사이클 폴더 목록. 가장 최근에 연결한 것이 맨 앞이다."""
+    """"경우 2"로 이 대화와 연결된 사이클 폴더 목록. 가장 최근에 연결한 것이 맨 앞이다."""
     if not session_id or not cycles.is_dir():
         return []
     bound = [f for f in cycles.glob("*/session") if f.read_text().strip() == session_id]
@@ -189,7 +191,7 @@ def cycle_name_from_env(harness):
 
 
 def current_cycle(cycles, session_id):
-    """이 세션이 진행 중인 사이클 폴더. "경우 1"(CYCLE_NAME)을 먼저 보고, 없으면 "경우 2"(session 파일)를 본다. 없으면 None."""
+    """이 대화가 진행 중인 사이클 폴더. "경우 1"(CYCLE_NAME)을 먼저 보고, 없으면 "경우 2"(session 파일)를 본다. 없으면 None."""
     name = cycle_name_from_env(cycles.parent)
     if name:
         folder = cycles / name
@@ -268,7 +270,7 @@ def find_cycle_folder(cycles, given):
 
 
 def bind_if_here_command(cycles, data):
-    """방금 실행한 Bash 명령이 --here 명령이면, 이 세션의 ID를 그 사이클의 session 파일에 적는다("경우 2"의 연결).
+    """방금 실행한 Bash 명령이 --here 명령이면, 이 대화의 ID를 그 사이클의 session 파일에 적는다("경우 2"의 연결).
 
     반환값: 연결한 사이클 폴더. 연결하지 않았으면 None.
     """
@@ -284,15 +286,16 @@ def bind_if_here_command(cycles, data):
 
 
 def release_finished(cycles, data):
-    """사람이 새 메시지를 입력했을 때, 이 세션과 연결된 사이클 중 끝났거나 중지된 것의 session 파일을 지운다."""
-    if cycle_name_from_env(cycles.parent) or str(data.get("prompt", "")).startswith(SYSTEM_PROMPT_PREFIXES):
+    """새 메시지가 들어왔을 때, 이 대화와 연결된 사이클 중 끝났거나 중지된 것의 session 파일을 지운다."""
+    if cycle_name_from_env(cycles.parent) or not is_typed_prompt(data):
         return
     for folder in bound_cycles(cycles, data.get("session_id")):
         if read_cycle_state(folder) in FINISHED_STATES:
             (folder / "session").unlink()
 
 
-def is_human_prompt(data):
+def is_typed_prompt(data):
+    """대화창에 입력한 메시지다. 서브에이전트의 결과 보고나 백그라운드 task 알림이 아니다."""
     return not str(data.get("prompt", "")).startswith(SYSTEM_PROMPT_PREFIXES)
 
 
@@ -361,7 +364,7 @@ def main():
         if tool not in ALWAYS_ALLOWED_TOOLS and read_cycle_state(folder) == "중지":
             log(folder, data, event="blocked", tool=tool)
             print(
-                f"사이클 {folder.name}은 사람이 중지했습니다. 도구를 더 실행하지 말고, 하던 일을 멈추고 끝내세요.",
+                f"사이클 {folder.name}은 중지되었습니다. 도구를 더 실행하지 말고, 하던 일을 멈추고 끝내세요.",
                 file=sys.stderr,
             )
             return 2
@@ -387,8 +390,8 @@ def main():
         detail = next((data[field] for field in DETAIL_FIELDS if data.get(field)), None)
         report = one_line(data.get("last_assistant_message"), REPORT_MAX_LENGTH)
         log(folder, data, event=EVENT_NAMES[event], detail=detail, report=report)
-    if event == "UserPromptSubmit" and is_human_prompt(data):
-        cycle_state.receive_human_prompt(folder)
+    if event == "UserPromptSubmit" and is_typed_prompt(data):
+        cycle_state.receive_reply(folder)
     elif event == "Stop":
         cycle_state.end_turn(folder)
     elif event == "SessionStart":
@@ -401,6 +404,6 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except Exception as error:  # 훅 오류로 세션을 막지 않는다
+    except Exception as error:  # 훅 오류로 개발자의 일을 막지 않는다
         print(f"cycle-activity 훅 오류: {error}", file=sys.stderr)
         sys.exit(0)

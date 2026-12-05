@@ -1,15 +1,15 @@
 """작업 사이클의 상태를 코드로 기록한다.
 
 사이클의 상태는 개발자(LLM)가 적지 않는다. 훅(cycle-activity.py)이 Claude Code의 사건(에이전트 시작과 끝, 턴의 끝,
-사람의 입력, git 명령)을 보고, ./cycle의 명령(prepare, approve, backtrack, pr, finish)이 사람과 개발자의 결정을 받아
+새 메시지, git 명령)을 보고, ./cycle의 명령(prepare, approve, backtrack, pr, finish)이 개발자의 결정을 받아
 이 모듈의 함수로 바꾼다. 규칙은 docs/용어와 단위 정의.md와 docs/작업 사이클 운영.md에 있다.
 
 파일
     cycles/<사이클>/state.json  기계가 읽는 상태. 이 모듈만 쓴다.
-    cycles/<사이클>/record.md   사람과 모니터가 읽는 사이클 기록. "현재 위치" 줄은 state.json에서 다시 만들고,
+    cycles/<사이클>/record.md   ./cycle status와 모니터가 읽는 사이클 기록. "현재 위치" 줄은 state.json에서 다시 만들고,
                                 이력은 줄을 덧붙인다. 형식은 docs/작업 사이클 운영.md 8장.
 
-state.json이 없는 사이클(개발자가 record.md를 직접 쓰던 사이클)은 처음 읽을 때 record.md의 현재 위치로 만든다.
+state.json이 없는 사이클은 처음 읽을 때 record.md의 현재 위치로 만든다.
 
 여러 훅(개발자와 에이전트)과 ./cycle이 동시에 실행될 수 있어, 상태를 바꾸는 일은 모두 `CycleLock` 안에서 한다.
 """
@@ -37,15 +37,18 @@ UNSET = "(미정)"
 # record.md "현재 위치"의 상태 값
 STATE_PREPARING = "준비"
 STATE_WRITING = "작성 중"
-STATE_REVIEWING = "검토 대기"
-STATE_WAITING_HUMAN = "사람 대기"
+STATE_REVIEWING = "검토 중"
+STATE_WAITING_REPLY = "응답 대기"
 STATE_DONE = "완료"
 STATE_STOPPED = "중지"
 FINISHED_STATES = (STATE_DONE, STATE_STOPPED)
+# 상태 이름이 다른 형식으로 적힌 record.md와 state.json의 값. 그 형식의 사이클도 이어 갈 수 있게 읽는다.
+STATES_BY_OLD_NAME = {"검토 대기": STATE_REVIEWING, "사람 대기": STATE_WAITING_REPLY}
 
-ACTOR_HUMAN = "사람"
 ACTOR_DEVELOPER = "개발자"
-# 설계 작업의 한 회차에 줄 수 있는 피드백. 개발자와 사람을 따로 센다. 실행 작업에는 상한이 없다.
+# 터미널에서도, 개발자도 실행하는 명령(start, stop)이 남기는 이력의 "누가"
+ACTOR_CYCLE_COMMAND = "./cycle"
+# 설계 작업의 한 회차에 줄 수 있는 피드백. 누가 준 피드백이든 함께 센다. 실행 작업에는 상한이 없다.
 FEEDBACK_LIMIT = 5
 
 AGENT_TASKS = {"design-agent": TASK_DESIGN, "execution-agent": TASK_EXECUTION}
@@ -65,7 +68,7 @@ OPTION_LINE_TEMPLATE = r"^(- {key}:)[^\n]*$"
 
 
 class CycleError(Exception):
-    """사이클의 상태로는 할 수 없는 일. 메시지는 개발자와 사람에게 보여 줄 한국어 설명이다."""
+    """사이클의 상태로는 할 수 없는 일. 메시지는 개발자에게 보여 주고 출력하는 한국어 설명이다."""
 
 
 class CycleLock:
@@ -95,11 +98,10 @@ def new_state():
         "stage": NONE,
         "rounds": {TASK_DESIGN: 0, TASK_EXECUTION: 0},
         "version": 0,
-        "feedback": {"developer": 0, "human": 0},
+        # 지금 작업의 지금 회차에 준 피드백 수
+        "feedback": 0,
         "state": STATE_PREPARING,
-        # 직전 산출물이 나온 뒤 사람이 입력했는가. 다음 피드백과 승인을 사람의 것으로 센다.
-        "has_human_replied": False,
-        # 되돌림 보고서를 쓰고 사람의 결정을 기다리는 작업. 결정이 나면(다음 에이전트를 부르면) None.
+        # 되돌림 보고서를 쓰고 결정을 기다리는 작업. 결정이 나면(다음 에이전트를 부르면) None.
         "backtrack_from": None,
         # 되돌린 뒤 다시 할 때 회차를 올릴 작업
         "next_round_tasks": [],
@@ -142,10 +144,22 @@ def state_from_record(folder):
         state["rounds"][TASK_DESIGN] = max(state["rounds"][TASK_DESIGN], 1)
     version = re.search(r"v(\d+)$", position.get("버전", ""))
     state["version"] = int(version.group(1)) if version else 0
-    counts = re.match(r"개발자 (\d+), 사람 (\d+)", position.get("피드백", ""))
-    if counts:
-        state["feedback"] = {"developer": int(counts.group(1)), "human": int(counts.group(2))}
+    state["feedback"] = read_feedback_count(position.get("피드백", ""))
     state["state"] = position.get("상태", STATE_PREPARING) or STATE_PREPARING
+    return normalize_old_format(state)
+
+
+def read_feedback_count(text):
+    """record.md "피드백" 칸의 수. "3"이면 3. 두 쪽으로 나눠 센 형식 "개발자 2, 사람 1"이면 합친 3. 없으면 0."""
+    return sum(int(number) for number in re.findall(r"\d+", text))
+
+
+def normalize_old_format(state):
+    """다른 형식으로 적힌 상태(나눠 센 피드백, 이전 상태 이름)를 지금 형식으로 바꾼다."""
+    if isinstance(state["feedback"], dict):
+        state["feedback"] = sum(state["feedback"].values())
+    state["state"] = STATES_BY_OLD_NAME.get(state["state"], state["state"])
+    state.pop("has_human_replied", None)
     return state
 
 
@@ -154,7 +168,7 @@ def load_state(folder):
     if path.exists():
         state = new_state()
         state.update(json.loads(path.read_text()))
-        return state
+        return normalize_old_format(state)
     return state_from_record(folder)
 
 
@@ -163,10 +177,9 @@ def describe_position(state):
     task = state["task"]
     round_number = state["rounds"].get(task, 0) if task != NONE else 0
     version = f"v{state['version']}" if state["version"] else NONE
-    feedback = state["feedback"]
     return (
         f"작업: {task} / 단계: {state['stage']} / 회차: {round_number or NONE} / 버전: {version}"
-        f" / 피드백: 개발자 {feedback['developer']}, 사람 {feedback['human']} / 상태: {state['state']}"
+        f" / 피드백: {state['feedback']} / 상태: {state['state']}"
     )
 
 
@@ -303,25 +316,24 @@ def start_agent(folder, agent_type, prompt):
             stage = STAGE_IMPLEMENTATION if is_planning_done(folder) else STAGE_PLANNING
 
         if task in state["next_round_tasks"]:
-            # 되돌림 뒤 사람이 결정했다. 이 작업의 다음 회차를 시작한다.
+            # 되돌림 뒤 다음 진행이 정해졌다. 이 작업의 다음 회차를 시작한다.
             state["next_round_tasks"].remove(task)
             state["rounds"][task] = max(state["rounds"][task], 0) + 1
             state.update(task=task, stage=stage, version=1 if stage != STAGE_PLANNING else 0)
-            state["feedback"] = {"developer": 0, "human": 0}
+            state["feedback"] = 0
             state["backtrack_from"] = None
-            append_history(folder, state, "결정", ACTOR_HUMAN, f"{task} {state['rounds'][task]}회차 시작")
+            append_history(folder, state, "결정", ACTOR_DEVELOPER, f"{task} {state['rounds'][task]}회차 시작")
         elif state["task"] != task or state["stage"] != stage:
             # 순서대로 다음 일로 넘어간다.
             state["backtrack_from"] = None
             if state["task"] != task:
-                state["feedback"] = {"developer": 0, "human": 0}
+                state["feedback"] = 0
             state["rounds"][task] = state["rounds"][task] or 1
             state.update(task=task, stage=stage, version=1 if stage != STAGE_PLANNING else 0)
         elif has_output(folder, state) and stage != STAGE_PLANNING:
             # 나온 산출물에 피드백을 주고 다음 버전을 맡긴다.
             record_feedback(folder, state, prompt)
         state["state"] = STATE_WRITING
-        state["has_human_replied"] = False
         output = current_output_path(folder, state)
         target = in_cycle(folder, output) if output else "plan.md, TODO.md"
         append_history(folder, state, "작성", AGENT_ACTORS[agent_type], target)
@@ -331,17 +343,15 @@ def start_agent(folder, agent_type, prompt):
 
 def record_feedback(folder, state, prompt):
     """state의 지금 버전에 준 피드백을 세고, 지시문을 피드백 파일로 남기고, 버전을 올린다."""
-    actor = ACTOR_HUMAN if state["has_human_replied"] else ACTOR_DEVELOPER
-    key = "human" if actor == ACTOR_HUMAN else "developer"
-    if state["task"] == TASK_DESIGN and state["feedback"][key] >= FEEDBACK_LIMIT:
+    if state["task"] == TASK_DESIGN and state["feedback"] >= FEEDBACK_LIMIT:
         raise CycleError(
-            f"설계 작업의 {actor} 피드백을 이 회차에 {FEEDBACK_LIMIT}번 다 썼습니다. 피드백을 더 주지 않고 되돌립니다: "
-            "`./cycle backtrack <사이클>`로 되돌림 보고서를 만들고, 판단하는 절을 채워 사람에게 보여 줍니다."
+            f"설계 작업의 피드백을 이 회차에 {FEEDBACK_LIMIT}번 다 썼습니다. 피드백을 더 주지 않고 되돌립니다: "
+            "`./cycle backtrack <사이클>`로 되돌림 보고서를 만들고, 판단하는 절을 채워 보여 줍니다."
         )
     task, round_number = state["task"], state["rounds"][state["task"]]
     feedback_path(folder, task, round_number, state["version"]).write_text(str(prompt).strip() + "\n")
-    state["feedback"][key] += 1
-    append_history(folder, state, "피드백", actor, first_line(prompt))
+    state["feedback"] += 1
+    append_history(folder, state, "피드백", ACTOR_DEVELOPER, first_line(prompt))
     state["version"] += 1
 
 
@@ -383,7 +393,7 @@ def agent_context(folder, agent_type):
 
 
 def finish_agent(folder, agent_type, is_completed):
-    """개발자가 부른 에이전트가 돌아온 직후. 상태를 검토 대기로 바꾸고, 개발자에게 넘길 글을 돌려준다.
+    """개발자가 부른 에이전트가 돌아온 직후. 상태를 검토 중으로 바꾸고, 개발자에게 넘길 글을 돌려준다.
 
     구현이면 결과물 패치를 저장하고 검사 명령을 실행해, 그 결과를 글에 넣는다. 에이전트가 끝나지 않았으면
     (백그라운드로 불렀거나 끊김) 상태를 바꾸지 않고 None을 돌려준다.
@@ -414,7 +424,7 @@ def git(repo, *arguments, timeout=GIT_TIMEOUT_SECONDS):
 
 
 def find_check_command(folder, options):
-    """검사 명령. 사람이 정했으면 그것, 아니면 확정 설계의 "검사 명령" 절에서 처음 나오는 명령. 없으면 None."""
+    """검사 명령. `./cycle prepare --check`로 정했으면 그것, 아니면 확정 설계의 "검사 명령" 절에서 처음 나오는 명령. 없으면 None."""
     if is_set(options.get("검사 명령")):
         return options["검사 명령"]
     approved = Path(folder) / "design" / "approved.md"
@@ -471,28 +481,24 @@ def save_result_patch_and_check(folder, state, options):
     return lines
 
 
-# ---------- 사람의 차례 ----------
+# ---------- 턴의 끝과 응답 ----------
 
 def end_turn(folder):
-    """개발자가 턴을 마쳤다. 검토할 산출물이 있으면 사람을 기다린다."""
+    """개발자가 턴을 마쳤다. 검토 중이던 산출물이 있으면 응답을 기다린다."""
     with CycleLock(folder):
         state = load_state(folder)
         if state["state"] == STATE_REVIEWING:
-            state["state"] = STATE_WAITING_HUMAN
+            state["state"] = STATE_WAITING_REPLY
             save_state(folder, state)
 
 
-def receive_human_prompt(folder):
-    """사람이 메시지를 입력했다. 다음 피드백과 승인은 사람의 것으로 센다."""
+def receive_reply(folder):
+    """응답을 기다리는 동안 새 메시지가 들어왔다. 개발자가 다시 검토한다."""
     with CycleLock(folder):
         state = load_state(folder)
-        # 에이전트가 쓰는 동안 입력한 말은 산출물에 대한 답이 아니다.
-        if state["state"] not in (STATE_REVIEWING, STATE_WAITING_HUMAN):
-            return
-        state["has_human_replied"] = True
-        if state["state"] == STATE_WAITING_HUMAN:
+        if state["state"] == STATE_WAITING_REPLY:
             state["state"] = STATE_REVIEWING
-        save_state(folder, state)
+            save_state(folder, state)
 
 
 # ---------- ./cycle 명령 ----------
@@ -500,7 +506,7 @@ def receive_human_prompt(folder):
 def prepare(folder, repo=None, branch=None, requirement=None, check=None, clone_url=None):
     """요구사항, 대상 저장소, 브랜치, 검사 명령을 정하고, 브랜치를 만들거나 전환해 시작 커밋을 적는다.
 
-    반환값: 사람에게 보여 줄 줄들.
+    반환값: 출력할 줄들.
     """
     folder = Path(folder)
     harness = folder.parent.parent
@@ -547,7 +553,7 @@ def prepare(folder, repo=None, branch=None, requirement=None, check=None, clone_
 def switch_branch(repo, branch):
     """브랜치로 전환한다. 없으면 지금 커밋에서 만든다. 커밋하지 않은 변경이 있으면 멈춘다."""
     if git(repo, "status", "--porcelain").stdout.strip():
-        raise CycleError(f"{repo.name}에 커밋하지 않은 변경이 있습니다. 사람에게 알리고, 정리한 뒤 다시 준비합니다.")
+        raise CycleError(f"{repo.name}에 커밋하지 않은 변경이 있습니다. 이 사실을 알리고, 정리한 뒤 다시 준비합니다.")
     exists = git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0
     completed = git(repo, "switch", branch) if exists else git(repo, "switch", "-c", branch)
     if completed.returncode != 0:
@@ -568,26 +574,24 @@ def approve(folder):
             raise CycleError("계획은 승인하지 않습니다. 실행 에이전트에게 구현을 맡깁니다.")
         if state["task"] == NONE or not has_output(folder, state):
             raise CycleError("승인할 산출물이 없습니다.")
-        actor = ACTOR_HUMAN if state["has_human_replied"] else ACTOR_DEVELOPER
         output = current_output_path(folder, state)
-        append_history(folder, state, "승인", actor, in_cycle(folder, output))
+        append_history(folder, state, "승인", ACTOR_DEVELOPER, in_cycle(folder, output))
         if state["task"] == TASK_DESIGN:
             shutil.copyfile(output, folder / "design" / "approved.md")
             state.update(task=TASK_EXECUTION, stage=STAGE_PLANNING, version=0, state=STATE_WRITING)
-            state["feedback"] = {"developer": 0, "human": 0}
+            state["feedback"] = 0
             state["rounds"][TASK_EXECUTION] = state["rounds"][TASK_EXECUTION] or 1
             message = f"{output.name}을 확정 설계(design/approved.md)로 복사했습니다."
         else:
             state["is_result_approved"] = True
             state["state"] = STATE_REVIEWING
             message = f"결과물 {output.stem}을 승인했습니다. 대상 저장소에 커밋할 수 있습니다."
-        state["has_human_replied"] = False
         save_state(folder, state)
     return [message, describe_next_step(folder)]
 
 
 def backtrack(folder):
-    """되돌림 보고서 초안을 만들고 사람의 결정을 기다린다. 판단하는 절은 개발자가 채운다.
+    """되돌림 보고서 초안을 만들고 다음 진행의 결정을 기다린다. 판단하는 절은 개발자가 채운다.
 
     반환값: 보고서 경로와 안내 줄들.
     """
@@ -614,13 +618,13 @@ def backtrack(folder):
         append_history(folder, state, "되돌림", ACTOR_DEVELOPER, f"{target}: {in_cycle(folder, report)}")
         state["backtrack_from"] = task
         state["is_result_approved"] = False
-        state["state"] = STATE_WAITING_HUMAN
+        state["state"] = STATE_WAITING_REPLY
         save_state(folder, state)
     return [
         f"되돌림 보고서 초안: {relative(folder, report)}",
-        "\"해결되지 않은 문제\", \"입력에 대한 판단\", \"권하는 선택\"을 채우고, 보고서를 보여 주며 사람에게 다음 진행을 묻습니다.",
+        "\"해결되지 않은 문제\", \"입력에 대한 판단\", \"권하는 선택\"을 채우고, 보고서를 보여 주며 다음 진행을 묻습니다.",
         f"선택지: {choices}",
-        "사람이 고른 쪽의 에이전트를 부르면 그 작업의 다음 회차가 시작됩니다. 사이클 중지는 `./cycle stop`으로 합니다.",
+        "정해진 쪽의 에이전트를 부르면 그 작업의 다음 회차가 시작됩니다. 사이클 중지는 `./cycle stop`으로 합니다.",
     ]
 
 
@@ -638,7 +642,7 @@ def render_backtrack_report(folder, state, number, case, target, choices):
         f"- 작업: {task}, {round_number}회차, 마지막 버전 v{state['version']}\n"
         f"- 경우: {case}\n"
         f"- 되돌아갈 곳: {target}\n"
-        f"- 피드백: 개발자 {state['feedback']['developer']}번, 사람 {state['feedback']['human']}번\n\n"
+        f"- 피드백: {state['feedback']}번\n\n"
         f"## 시도한 것\n"
         f"| 버전 | 산출물 | 받은 피드백 |\n|---|---|---|\n" + "\n".join(rows) + "\n\n"
         f"## 해결되지 않은 문제\n(개발자가 채움: 여러 버전에 걸쳐 반복된 문제)\n\n"
@@ -688,7 +692,7 @@ def create_pr(folder, title=None):
     options = read_options(folder)
     repo = repo_path(folder, options)
     if shutil.which("gh") is None:
-        raise CycleError("gh 명령이 없습니다. PR은 사람이 직접 만듭니다.")
+        raise CycleError("gh 명령이 없어 PR을 만들 수 없습니다. PR은 GitHub에서 만들고, 사이클은 `./cycle finish`로 마칩니다.")
     if not is_pushed(repo):
         raise CycleError("브랜치를 push한 뒤에 PR을 만듭니다.")
     approved = (folder / "design" / "approved.md").read_text()
@@ -755,7 +759,7 @@ def stop(folder, decision_content):
     with CycleLock(folder):
         state = load_state(folder)
         state["state"] = STATE_STOPPED
-        append_history(folder, state, "중지", ACTOR_HUMAN, decision_content)
+        append_history(folder, state, "중지", ACTOR_CYCLE_COMMAND, decision_content)
         save_state(folder, state)
 
 
@@ -768,11 +772,10 @@ def describe_next_step(folder):
     options = read_options(folder)
     task, stage, status = state["task"], state["stage"], state["state"]
     review_mode = options.get("설계 검토" if task == TASK_DESIGN else "결과 검토", "반자동")
-    feedback = state["feedback"]
     if task == TASK_DESIGN:
-        counts = f", 피드백 개발자 {feedback['developer']}/{FEEDBACK_LIMIT}, 사람 {feedback['human']}/{FEEDBACK_LIMIT}"
+        counts = f", 피드백 {state['feedback']}/{FEEDBACK_LIMIT}"
     else:
-        counts = f", 피드백 개발자 {feedback['developer']}번, 사람 {feedback['human']}번(상한 없음)"
+        counts = f", 피드백 {state['feedback']}번(상한 없음)"
     if status in FINISHED_STATES:
         return f"다음 할 일: 없음. 사이클이 {status}되었습니다."
     if status == STATE_PREPARING:
@@ -783,7 +786,7 @@ def describe_next_step(folder):
             return f"다음 할 일: 준비. 정할 것: {', '.join(needs)}. 정한 값은 `./cycle prepare {folder.name} …`로 넘깁니다."
         return "다음 할 일: design-agent를 부릅니다. 지시문에는 경로를 쓰지 않습니다(훅이 넣어 줌)."
     if state["backtrack_from"] is not None:
-        return "다음 할 일: 되돌림 보고서를 보고 사람이 다음 진행을 정할 때까지 기다립니다."
+        return "다음 할 일: 되돌림 보고서를 보여 주고, 다음 진행이 정해질 때까지 기다립니다."
     if status == STATE_WRITING:
         agent = "design-agent" if task == TASK_DESIGN else "execution-agent"
         return f"다음 할 일: {agent}에게 {stage if stage != NONE else task}을 맡깁니다(이미 맡겼으면 끝나기를 기다림)."
@@ -792,8 +795,8 @@ def describe_next_step(folder):
     if state["is_result_approved"]:
         return (
             "다음 할 일: commit-message 스킬로 대상 저장소에 커밋하고, `git -C <저장소> push -u origin <브랜치>`, "
-            f"`./cycle pr {folder.name}` 순서로 진행합니다. push와 PR은 Claude Code가 사람에게 확인받습니다. "
-            f"사람이 거절하면 `./cycle finish {folder.name}`로 마칩니다. 변경이 없으면 바로 finish합니다."
+            f"`./cycle pr {folder.name}` 순서로 진행합니다. push와 PR은 Claude Code의 권한 확인을 거칩니다. "
+            f"거절되면 `./cycle finish {folder.name}`로 마칩니다. 변경이 없으면 바로 finish합니다."
         )
     output = current_output_path(folder, state)
     target = relative(folder, output) if output else "-"
