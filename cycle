@@ -211,6 +211,172 @@ def load_cycle(name):
     return text, read_options(text), read_position(text)
 
 
+def read_history(text):
+    """이력 표의 줄. [{"task": 작업, "version": 버전, "action": 일}, ...]. 머리글과 `|---` 줄은 건너뛴다."""
+    section = re.search(r"## 이력\n(.*?)(?=\n## |\Z)", text, re.S)
+    table_lines = [line.strip() for line in (section.group(1) if section else "").splitlines()]
+    body_lines = [line for line in table_lines if line.startswith("|") and not line.startswith("|---")]
+    rows = []
+    for line in body_lines[1:]:
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        if len(cells) >= 4:
+            rows.append({"task": cells[1], "version": cells[2], "action": cells[3]})
+    return rows
+
+
+# ---------- 진행 표시 ----------
+
+# 상태와 세부의 규칙은 docs/용어와 단위 정의.md의 "진행 표시"에 있다.
+# developer-harness-monitor의 progress.py가 같은 규칙으로 같은 글을 만든다.
+PHASE_REQUIREMENT = "요구사항 정의"
+PHASE_DESIGN = "설계"
+PHASE_EXECUTION = "실행"
+PHASE_DONE = "완료"
+PHASE_STOPPED = "중지"
+# 진행 표시줄에 그리는 순서. 중지는 진행 표시줄의 칸이 아니라 멈춘 칸의 표시다.
+PHASE_STEPS = (PHASE_REQUIREMENT, PHASE_DESIGN, PHASE_EXECUTION, PHASE_DONE)
+SEGMENT_SEPARATOR = " › "
+FEEDBACK_LIMIT = 5
+WRAP_UP_STAGE = "마무리"
+WRAP_UP_ACTIONS = ("커밋", "push", "PR")
+# 완료한 사이클의 세부. 이력에 있는 것 중 가장 뒤의 순서를 쓴다.
+OUTCOME_ACTIONS_LAST_FIRST = ("PR", "push", "커밋")
+OUTCOME_NO_CHANGE = "변경 없음"
+# 세부의 마지막 칸(지금 하는 일). record.md 상태에서 정한다.
+NOW_BY_STATE = {"준비": "준비 중", "작성 중": "작성 중", "검토 대기": "검토 중", "사람 대기": "사람 검토 대기"}
+NOW_COMMITTING = "커밋 중"
+NOW_WAITING_APPROVAL = "사람 승인 대기"
+NOW_WAITING_DECISION = "사람 결정 대기"
+NOW_STOPPED = "중지"
+# record.md의 버전: "v2", 또는 산출물 파일 이름처럼 회차를 붙인 "r1-v2"
+VERSION_PATTERN = re.compile(r"(?:r\d+-)?v(\d+)")
+
+
+def find_last_work_row(history):
+    """이력에서 ./cycle stop이 적은 중지 줄을 뺀 마지막 줄. 멈추기 직전에 무엇을 하고 있었는지 본다."""
+    work_rows = [row for row in history if row["action"] != "중지"]
+    return work_rows[-1] if work_rows else None
+
+
+def is_backtrack_pending(last_row):
+    """되돌림 보고서를 쓰고 사람의 결정을 기다리는 중이다."""
+    return last_row is not None and last_row["action"] == "되돌림"
+
+
+def is_wrapping_up(position, last_row):
+    """결과물이 승인되어 커밋, push, PR을 하는 중이다."""
+    if position.get("작업") != "실행" or last_row is None:
+        return False
+    is_result_approved = last_row["action"] == "승인" and last_row["task"] == "실행"
+    return is_result_approved or last_row["action"] in WRAP_UP_ACTIONS
+
+
+def find_reached_phase(position, last_row):
+    """진행 표시줄에서 사이클이 와 있는 칸. 완료와 중지는 따지지 않고 현재 위치만으로 정한다. 모르면 None."""
+    if position.get("상태") == "준비":
+        return PHASE_REQUIREMENT
+    if position.get("작업") == "설계":
+        # 설계 작업에서 되돌리면 요구사항 재검토다.
+        return PHASE_REQUIREMENT if is_backtrack_pending(last_row) else PHASE_DESIGN
+    if position.get("작업") == "실행":
+        return PHASE_EXECUTION
+    return None
+
+
+def describe_version(version):
+    """"v1" → "초안", "v3"과 "r2-v3" → "2차 수정". 값이 없으면 None, 형식이 다르면 그대로. 회차("r2-")는 쓰지 않는다."""
+    if version in ("", "-"):
+        return None
+    match = VERSION_PATTERN.fullmatch(version)
+    if not match or int(match.group(1)) < 1:
+        return version
+    revision_count = int(match.group(1)) - 1
+    return "초안" if revision_count == 0 else f"{revision_count}차 수정"
+
+
+def build_place_segments(position, reached_phase, last_row):
+    """세부의 앞쪽 칸: 회차, 단계, 버전 중 해당하는 것. 순서는 언제나 회차 › 단계 › 버전이다."""
+    segments = []
+    round_number = position.get("회차", "-")
+    if round_number.isdigit() and int(round_number) > 1:
+        segments.append(f"{round_number}회차")
+    if reached_phase not in (PHASE_DESIGN, PHASE_EXECUTION):
+        return segments
+    if is_wrapping_up(position, last_row):
+        return segments + [WRAP_UP_STAGE]
+    stage = position.get("단계", "-")
+    if reached_phase == PHASE_EXECUTION and stage in ("계획", "구현"):
+        segments.append(stage)
+    # 계획 단계는 피드백 반복이 없어 버전이 없다. 되돌림을 결정하는 동안에는 고쳐 가는 산출물이 없다.
+    has_versions = reached_phase == PHASE_DESIGN or stage == "구현"
+    version = describe_version(position.get("버전", "-"))
+    if has_versions and version and not is_backtrack_pending(last_row):
+        segments.append(version)
+    return segments
+
+
+def describe_now(position, last_row):
+    """세부의 마지막 칸: 지금 하는 일."""
+    if is_backtrack_pending(last_row):
+        return NOW_WAITING_DECISION
+    if is_wrapping_up(position, last_row):
+        return NOW_COMMITTING if last_row["action"] == "승인" else NOW_WAITING_APPROVAL
+    state = position.get("상태", "-")
+    return NOW_BY_STATE.get(state, state)
+
+
+def describe_outcome(history):
+    """완료한 사이클의 세부: 이력에 남은 커밋, push, PR 중 가장 뒤의 순서. 하나도 없으면 "변경 없음"."""
+    actions = {row["action"] for row in history}
+    return next((action for action in OUTCOME_ACTIONS_LAST_FIRST if action in actions), OUTCOME_NO_CHANGE)
+
+
+def read_feedback_counts(position):
+    """{"개발자": 1, "사람": 0}. 피드백 기록이 없으면 {}."""
+    counts = re.match(r"개발자 (\d+), 사람 (\d+)", position.get("피드백", ""))
+    if not counts:
+        return {}
+    return {"개발자": int(counts.group(1)), "사람": int(counts.group(2))}
+
+
+def describe_progress(position, history):
+    """사이클의 상태와 세부. {"phase", "detail", "reached_phase", "is_iterating"}.
+
+    모르는 값은 "-"이고, reached_phase는 None이다. is_iterating은 산출물을 피드백으로 고쳐 가는 중이라 피드백 한도를
+    보여 줄 때다. 끝났거나, 마무리 중이거나, 되돌림 결정을 기다리면 아니다.
+    """
+    state = position.get("상태", "-")
+    if state == "완료":
+        return {"phase": PHASE_DONE, "detail": describe_outcome(history), "reached_phase": PHASE_DONE, "is_iterating": False}
+    last_row = find_last_work_row(history)
+    reached_phase = find_reached_phase(position, last_row)
+    if reached_phase is None:
+        return {"phase": "-", "detail": "-", "reached_phase": None, "is_iterating": False}
+    segments = build_place_segments(position, reached_phase, last_row)
+    if state == "중지":
+        return {
+            "phase": PHASE_STOPPED,
+            "detail": SEGMENT_SEPARATOR.join(segments + [NOW_STOPPED]),
+            "reached_phase": reached_phase,
+            "is_iterating": False,
+        }
+    return {
+        "phase": reached_phase,
+        "detail": SEGMENT_SEPARATOR.join(segments + [describe_now(position, last_row)]),
+        "reached_phase": reached_phase,
+        "is_iterating": not is_backtrack_pending(last_row) and not is_wrapping_up(position, last_row),
+    }
+
+
+def describe_place(position, history):
+    """사이클이 와 있는 곳. "실행 › 구현 › 1차 수정". 중지 이력에 쓴다."""
+    last_row = find_last_work_row(history)
+    reached_phase = find_reached_phase(position, last_row)
+    if reached_phase is None:
+        return "-"
+    return SEGMENT_SEPARATOR.join([reached_phase] + build_place_segments(position, reached_phase, last_row))
+
+
 # ---------- activity.log ----------
 
 def read_activity(name):
@@ -291,13 +457,12 @@ STYLE_CODES = {"bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "3
 RESET = "\033[0m"
 ANSI_SEQUENCE = re.compile(r"\033\[[0-9;?]*[A-Za-z]")
 
-CYCLE_STATE_STYLES = {
-    "준비": ("dim",),
-    "작성 중": ("cyan",),
-    "검토 대기": ("blue",),
-    "사람 대기": ("yellow", "bold"),
-    "완료": ("green",),
-    "중지": ("red",),
+PHASE_STYLES = {
+    PHASE_REQUIREMENT: ("cyan",),
+    PHASE_DESIGN: ("cyan",),
+    PHASE_EXECUTION: ("blue",),
+    PHASE_DONE: ("green",),
+    PHASE_STOPPED: ("red",),
 }
 
 # 세션 상태마다 앞에 붙이는 표시와 색. systemctl status의 ●처럼 한눈에 보이게 한다.
@@ -313,7 +478,6 @@ SESSION_MARKS = {
     "기록 없음": ("○", ("dim",)),
 }
 
-FEEDBACK_LIMIT = 5
 # 일하는 중인데 도구 실행이 이만큼 없으면, 생각하거나 긴 글을 만드는 중일 수 있다고 덧붙인다.
 QUIET_HINT_AFTER_SECONDS = 60
 
@@ -344,54 +508,51 @@ def format_elapsed(seconds):
     return f"{minutes}분 {seconds}초" if minutes else f"{seconds}초"
 
 
-def describe_position(position):
-    """"실행 · 구현 · v2". 회차는 되돌려 다시 하는 2회차부터 버전 앞에 붙인다("설계 · 2회차 v1")."""
-    task = position.get("작업", "-")
-    if task in ("", "-"):
-        return "-"
-    parts = [task]
-    if position.get("단계", "-") not in ("", "-"):
-        parts.append(position["단계"])
-    round_number = position.get("회차", "-")
-    version = position.get("버전", "-")
-    parts.append(version if round_number in ("", "-", "1") else f"{round_number}회차 {version}")
-    return " · ".join(parts)
+def paint_phase(phase):
+    return paint(phase, *PHASE_STYLES.get(phase, ()))
 
 
-def paint_feedback_count(who, count):
-    """피드백 횟수. 상한에 가까우면 노랑, 상한이면 빨강."""
-    text = f"{who} {count}/{FEEDBACK_LIMIT}"
-    if count >= FEEDBACK_LIMIT:
-        return paint(text, "red", "bold")
-    if count == FEEDBACK_LIMIT - 1:
-        return paint(text, "yellow")
+def paint_detail(progress, position):
+    """세부. 사람을 기다리면 노랑. 피드백이 한도까지 1번 남으면 노랑 ⚠, 다 쓰면 빨강 ⚠를 붙인다."""
+    detail = progress["detail"]
+    is_waiting_for_human = detail.rsplit(SEGMENT_SEPARATOR, 1)[-1].startswith("사람")
+    text = paint(detail, "yellow") if is_waiting_for_human else detail
+    if not progress["is_iterating"]:
+        return text
+    highest_count = max(read_feedback_counts(position).values(), default=0)
+    if highest_count >= FEEDBACK_LIMIT:
+        return text + " " + paint("⚠", "red", "bold")
+    if highest_count == FEEDBACK_LIMIT - 1:
+        return text + " " + paint("⚠", "yellow", "bold")
     return text
 
 
-def describe_feedback(position):
-    """"개발자 1/5 · 사람 0/5". 피드백 기록이 없으면 빈 문자열."""
-    counts = re.match(r"개발자 (\d+), 사람 (\d+)", position.get("피드백", ""))
-    if not counts:
-        return ""
-    developer_count, human_count = int(counts.group(1)), int(counts.group(2))
-    return f"{paint_feedback_count('개발자', developer_count)} · {paint_feedback_count('사람', human_count)}"
+def describe_feedback_left(position):
+    """"개발자 1번 남음". 이 회차에 받은 피드백이 있는 쪽만 쓴다. 없으면 빈 문자열."""
+    return " · ".join(
+        f"{who} {max(FEEDBACK_LIMIT - count, 0)}번 남음"
+        for who, count in read_feedback_counts(position).items()
+        if count > 0
+    )
 
 
-def feedback_warning(position):
-    """목록에 붙일 피드백 경고. 어느 쪽이든 상한에 가까우면 그쪽 횟수만, 아니면 빈 문자열."""
-    counts = re.match(r"개발자 (\d+), 사람 (\d+)", position.get("피드백", ""))
-    if not counts:
-        return ""
-    near_limit = [
-        paint_feedback_count(who, int(count))
-        for who, count in zip(("개발자", "사람"), counts.groups())
-        if int(count) >= FEEDBACK_LIMIT - 1
-    ]
-    return " · ".join(near_limit)
-
-
-def paint_cycle_state(state):
-    return paint(state, *CYCLE_STATE_STYLES.get(state, ()))
+def paint_steps(progress):
+    """진행 표시줄. "요구사항 정의 ✓ ─ 설계 ✓ ─ 실행 ● ─ 완료". 중지한 칸에는 ✕. 모르면 "-"."""
+    if progress["reached_phase"] not in PHASE_STEPS:
+        return "-"
+    reached_index = PHASE_STEPS.index(progress["reached_phase"])
+    is_done = progress["phase"] == PHASE_DONE
+    steps = []
+    for index, phase in enumerate(PHASE_STEPS):
+        if index < reached_index or is_done:
+            steps.append(paint(f"{phase} ✓", "green"))
+        elif index == reached_index and progress["phase"] == PHASE_STOPPED:
+            steps.append(paint(f"{phase} ✕", "red", "bold"))
+        elif index == reached_index:
+            steps.append(paint(f"{phase} ●", "bold"))
+        else:
+            steps.append(paint(phase, "dim"))
+    return paint(" ─ ", "dim").join(steps)
 
 
 def session_mark(session):
@@ -454,23 +615,19 @@ def list_lines():
     cycles = []
     for name in names:
         text, options, position = load_cycle(name)
-        cycles.append((started_at(name, text, options), name, position))
+        cycles.append((started_at(name, text, options), name, position, describe_progress(position, read_history(text))))
     cycles.sort(reverse=True)
     name_header = "사이클"
     name_width = max(display_width(n) for n in [name_header, *names]) + 2
-    lines = [paint("  " + pad(name_header, name_width) + pad("상태", 12) + pad("세션", 14) + "위치", "dim")]
-    for _, name, position in cycles:
+    lines = [paint("  " + pad(name_header, name_width) + pad("세션", 14) + pad("상태", 16) + "세부", "dim")]
+    for _, name, position, progress in cycles:
         session, _ = session_state(read_activity(name))
-        location = describe_position(position)
-        warning = feedback_warning(position)
-        if location != "-" and warning:
-            location += paint(" · 피드백 ", "dim") + warning
         lines.append(
             session_mark(session) + " "
             + pad(paint(name, "bold"), name_width)
-            + pad(paint_cycle_state(position.get("상태", "-")), 12)
             + pad(paint_session(session), 14)
-            + location
+            + pad(paint_phase(progress["phase"]), 16)
+            + paint_detail(progress, position)
         )
     return lines
 
@@ -492,11 +649,12 @@ def describe_session_evidence(last):
 
 
 def detail_lines(name):
-    _, options, position = load_cycle(name)
+    text, options, position = load_cycle(name)
+    progress = describe_progress(position, read_history(text))
     entries = read_activity(name)
     now = datetime.datetime.now()
     session, last = session_state(entries)
-    label_width = display_width("피드백")
+    label_width = display_width("수정 한도")
 
     def field(label, value):
         return "  " + paint(pad_left(label, label_width), "dim") + "  " + value
@@ -505,14 +663,15 @@ def detail_lines(name):
         session_mark(session) + " " + paint(name, "bold"),
         "  " + first_requirement_line(name),
         "",
-        field("상태", paint_cycle_state(position.get("상태", "-"))),
-        field("세션", paint_session(session) + describe_session_evidence(last)),
-        field("위치", describe_position(position)),
+        field("상태", paint_phase(progress["phase"])),
+        field("진행", paint_steps(progress)),
+        field("세부", paint_detail(progress, position)),
     ]
-    feedback = describe_feedback(position)
-    if feedback:
-        lines.append(field("피드백", feedback))
+    feedback_left = describe_feedback_left(position)
+    if feedback_left and progress["is_iterating"]:
+        lines.append(field("수정 한도", feedback_left))
     lines += [
+        field("세션", paint_session(session) + describe_session_evidence(last)),
         field("대상", f"{options.get('대상 저장소', UNSET)} ({options.get('브랜치', UNSET)})"),
         field("검토", f"설계 {options.get('설계 검토', '-')} · 결과 {options.get('결과 검토', '-')}"),
         "",
@@ -715,7 +874,7 @@ def command_stop(args):
         print("중지하지 않았습니다.")
         return
 
-    stopped_at = describe_position(position)
+    stopped_at = describe_place(position, read_history(text))
     text = set_state(text, "중지")
     text = append_history(text, position.get("작업", "-"), position.get("버전", "-"), "중지", "사람", f"{stopped_at}에서 중지")
     record_path(name).write_text(text)
