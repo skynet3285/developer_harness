@@ -179,7 +179,7 @@ class FullCycleTest(CycleTestCase):
         h.hook("UserPromptSubmit", prompt="승인")
         h.cycle("approve", "greeting")
         self.assertTrue((h.folder / "design" / "approved.md").exists())
-        self.assertIn("작업: 실행 / 단계: 계획", h.position())
+        self.assertIn("작업: 실행 / 작업 단계: 계획", h.position())
 
         # 계획
         self.assertIsNone(h.call_agent("execution-agent"))
@@ -190,7 +190,7 @@ class FullCycleTest(CycleTestCase):
 
         # 구현: 결과물 패치와 검사 결과를 훅이 남긴다.
         self.assertIsNone(h.call_agent("execution-agent"))
-        self.assertIn("작업: 실행 / 단계: 구현 / 회차: 1 / 버전: v1", h.position())
+        self.assertIn("작업: 실행 / 작업 단계: 구현 / 회차: 1 / 버전: v1", h.position())
         context = h.hook("SubagentStart", agent_type="execution-agent", agent_id="a4")["additionalContext"]
         self.assertIn("할 일: 구현", context)
         self.assertIn("results/r1-v1.md", context)
@@ -254,7 +254,7 @@ class FeedbackLimitTest(CycleTestCase):
         # 다음 진행이 정해져 설계 에이전트를 다시 부르면 2회차가 시작된다.
         h.hook("UserPromptSubmit", prompt="브리프를 보완해서 다시")
         self.assertIsNone(h.call_agent("design-agent", "다시 설계"))
-        self.assertIn("작업: 설계 / 단계: - / 회차: 2 / 버전: v1 / 피드백: 0", h.position())
+        self.assertIn("작업: 설계 / 작업 단계: - / 회차: 2 / 버전: v1 / 피드백: 0", h.position())
         self.assertIn("backtrack/1.md", h.hook("SubagentStart", agent_type="design-agent", agent_id="b")["additionalContext"])
         self.assertIn(("설계", "v1", "결정", "개발자"), h.actions())
 
@@ -292,6 +292,19 @@ class GuardTest(CycleTestCase):
     def test_execution_needs_approved_design(self):
         h = self.prepared()
         self.assertIn("확정 설계", h.call_agent("execution-agent"))
+
+    def test_feedback_row_shows_first_line_without_markdown_marker(self):
+        h = self.prepared()
+        h.call_agent("design-agent", "설계")
+        self.write_design(1)
+        h.agent_returns("design-agent")
+        h.call_agent("design-agent", "## 피드백\n\n- 정률 쿠폰의 상한액 처리가 빠짐\n- 테스트 추가")
+        self.assertIn(("설계", "v1", "피드백", "개발자"), h.actions())
+        self.assertIn("| 피드백 | 개발자 | 피드백 |", h.record())
+        self.write_design(2)
+        h.agent_returns("design-agent")
+        h.call_agent("design-agent", "\n- 정률 쿠폰의 상한액 처리가 빠짐")
+        self.assertIn("| 피드백 | 개발자 | 정률 쿠폰의 상한액 처리가 빠짐 |", h.record())
 
     def test_git_words_in_heredoc_text_are_not_commands(self):
         """파일에 쓰는 글 속의 "git … commit"은 커밋으로 막지 않는다. 명령으로 쓴 커밋은 막는다."""
@@ -338,13 +351,14 @@ class GuardTest(CycleTestCase):
         self.assertIn("이미 중지", h.cycle("finish", "greeting", check=False).stderr)
 
     def test_record_without_state_file_is_read(self):
-        """state.json이 없는 사이클도 현재 위치로 이어 간다. 진행 칸을 "상태"로 적고 피드백을 두 쪽으로 나눠 적은 형식도 읽는다."""
+        """state.json이 없는 사이클도 현재 위치로 이어 간다. 진행 칸을 "상태"로, 작업 단계 칸을 "단계"로 적고 피드백을 두 쪽으로 나눠 적은 형식도 읽는다."""
         h = self.prepared()
         (h.folder / "state.json").unlink()
         record = h.record().replace(
-            "작업: - / 단계: - / 회차: - / 버전: - / 피드백: 0 / 진행: 준비",
+            "작업: - / 작업 단계: - / 회차: - / 버전: - / 피드백: 0 / 진행: 준비",
             "작업: 설계 / 단계: - / 회차: 1 / 버전: v3 / 피드백: 개발자 1, 사람 1 / 상태: 검토 대기",
         )
+        self.assertIn("/ 단계: - /", record)
         self.assertIn("상태: 검토 대기", record)
         (h.folder / "record.md").write_text(record)
         self.write_design(3)

@@ -136,7 +136,8 @@ def state_from_record(folder):
     state = new_state()
     task = position.get("작업", NONE)
     state["task"] = task if task in (TASK_DESIGN, TASK_EXECUTION) else NONE
-    state["stage"] = position.get("단계", NONE) or NONE
+    # 작업 단계 칸을 "단계"로 적은 기록도 같은 칸으로 읽는다.
+    state["stage"] = position.get("작업 단계") or position.get("단계") or NONE
     round_text = position.get("회차", "")
     if state["task"] != NONE and round_text.isdigit():
         state["rounds"][state["task"]] = int(round_text)
@@ -179,7 +180,7 @@ def describe_position(state):
     round_number = state["rounds"].get(task, 0) if task != NONE else 0
     version = f"v{state['version']}" if state["version"] else NONE
     return (
-        f"작업: {task} / 단계: {state['stage']} / 회차: {round_number or NONE} / 버전: {version}"
+        f"작업: {task} / 작업 단계: {state['stage']} / 회차: {round_number or NONE} / 버전: {version}"
         f" / 피드백: {state['feedback']} / 진행: {state['state']}"
     )
 
@@ -286,10 +287,16 @@ def missing_preparation(options):
     return [key for key in ("대상 저장소", "브랜치", "시작 커밋") if not is_set(options.get(key))]
 
 
+# 줄 앞의 마크다운 표시: 목록(-, *, +, 1.), 제목(#), 인용(>).
+LINE_MARKER = re.compile(r"^(?:[-*+]|\d+[.)]|#+|>)\s+")
+
+
 def first_line(text, max_length=120):
+    """글의 첫 줄. 이력 한 칸에 넣으므로 마크다운 표시를 떼고 max_length자까지 자른다. 빈 글이면 "-"."""
     for line in str(text).splitlines():
-        if line.strip():
-            return line.strip()[:max_length]
+        line = LINE_MARKER.sub("", line.strip())
+        if line:
+            return line[:max_length]
     return NONE
 
 
