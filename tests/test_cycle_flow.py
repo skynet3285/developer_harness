@@ -6,6 +6,7 @@
 실행: python3 -m unittest discover -s tests
 """
 
+import fnmatch
 import json
 import os
 import re
@@ -296,6 +297,22 @@ class GuardTest(CycleTestCase):
         self.write_design(2)
         self.assertIsNone(h.call_agent("design-agent", "한 번 더"))
         self.assertIn("버전: v3 / 피드백: 개발자 2, 사람 0", h.position())
+
+    def test_ask_rules_confirm_only_push_and_pr(self):
+        """`*`는 앞부분 일치라, `./cycle pr*`처럼 쓰면 `./cycle prepare`도 확인 창을 띄운다."""
+        settings = json.loads((SOURCE / ".claude" / "settings.json").read_text())
+        patterns = [rule[len("Bash("):-1] for rule in settings["permissions"]["ask"] if rule.startswith("Bash(")]
+
+        def asks(command):
+            return any(fnmatch.fnmatchcase(command, pattern) for pattern in patterns)
+
+        for command in ("./cycle pr cycle-a", "./cycle pr cycle-a --title 제목 2>&1", "git push -u origin feature/x",
+                        "git -C workspace/shop push", "gh pr create --fill"):
+            self.assertTrue(asks(command), command)
+        for command in ("./cycle prepare cycle-a", "./cycle prepare cycle-a 2>&1", "./cycle approve cycle-a",
+                        "./cycle finish cycle-a", "git status", "git -C workspace/shop commit -m x"):
+            self.assertFalse(asks(command), command)
+
 
     def test_sandbox_session_is_not_the_running_claude_session(self):
         """활동 기록의 프로세스는 테스트 프로세스다. 테스트를 실행한 Claude Code 세션이 아니다."""
