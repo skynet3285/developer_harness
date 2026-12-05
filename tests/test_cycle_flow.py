@@ -293,6 +293,35 @@ class GuardTest(CycleTestCase):
         h = self.prepared()
         self.assertIn("확정 설계", h.call_agent("execution-agent"))
 
+    def test_git_words_in_heredoc_text_are_not_commands(self):
+        """파일에 쓰는 글 속의 "git … commit"은 커밋으로 막지 않는다. 명령으로 쓴 커밋은 막는다."""
+        h = self.prepared()
+        plan = h.folder.relative_to(h.root) / "plan.md"
+        write_plan = f"cat > {plan} <<'EOF'\n- workspace/{REPO}: git 없음, 설치본(새 커밋 뒤, commit null)\nEOF"
+        self.assertIsNone(h.bash(write_plan))
+        self.assertIn("commit null", (h.root / plan).read_text())
+        self.assertIn("승인", h.bash(f"cd workspace/{REPO} && git commit -q -m 'feat: 인사말'"))
+
+    def test_check_command_written_from_harness_root_runs_in_repo(self):
+        """검사 명령을 하네스 루트 기준(`cd workspace/<저장소> && …`)으로 적어도 대상 저장소에서 실행한다."""
+        h = self.harness
+        h.start()
+        h.cycle("prepare", "greeting", "--branch", "feature/greeting", "--check", f"cd workspace/{REPO} && {CHECK_COMMAND}")
+        h.call_agent("design-agent", "설계")
+        self.write_design(1)
+        h.agent_returns("design-agent")
+        h.cycle("approve", "greeting")
+        h.call_agent("execution-agent")
+        h.write("plan.md", "# 구현 계획\n")
+        h.write("TODO.md", "# TODO\n")
+        h.agent_returns("execution-agent")
+        h.call_agent("execution-agent")
+        (h.repo / "hello.py").write_text("print('안녕')\n")
+        h.write("results/r1-v1.md", "# 결과물 r1-v1\n")
+        handed = h.agent_returns("execution-agent")
+        self.assertIn(f"검사 명령 `{CHECK_COMMAND}`: 통과", handed)
+        self.assertTrue((h.folder / "results" / "r1-v1.check.log").read_text().startswith(f"$ {CHECK_COMMAND}\n"))
+
     def test_cycle_stopped_while_preparing_shows_requirement_step(self):
         h = self.prepared()
         h.cycle("stop", "greeting", "--yes")

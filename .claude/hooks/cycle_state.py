@@ -440,6 +440,18 @@ def find_check_command(folder, options):
     return inline.group(1) if inline else None
 
 
+def without_repo_cd(command, options):
+    """대상 저장소에서 실행할 검사 명령. 하네스 루트 기준으로 쓴 `cd workspace/<저장소> && `는 뗀다.
+
+    검사 명령은 대상 저장소에서 실행한다. 개발자는 하네스 루트에서 `cd workspace/<저장소> && <명령>`으로 실행하므로,
+    그 모양으로 적은 명령도 같은 뜻으로 받는다.
+    """
+    repo = re.escape(options.get("대상 저장소", "").strip("/"))
+    if not repo:
+        return command
+    return re.sub(rf"^\s*cd\s+(?:\./)?{repo}/?\s*&&\s*", "", command) or command
+
+
 def read_section(markdown, title):
     """`## <title>` 절의 본문. 없으면 빈 문자열."""
     match = re.search(rf"^## {re.escape(title)}\s*\n(.*?)(?=^## |\Z)", markdown, re.M | re.S)
@@ -461,6 +473,8 @@ def save_result_patch_and_check(folder, state, options):
     lines.append("바뀐 범위:\n" + (stat or "(변경 없음)"))
 
     command = find_check_command(folder, options)
+    if command is not None:
+        command = without_repo_cd(command, options)
     if command is None:
         lines.append("검사 명령을 찾지 못해 실행하지 않았습니다. 확정 설계의 \"검사 명령\" 절을 확인합니다.")
         return lines

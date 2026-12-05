@@ -102,8 +102,13 @@ FINISHED_STATES = cycle_state.FINISHED_STATES
 AGENT_TOOLS = ("Agent", "Task")
 
 # 상태를 기록하는 git 명령. 대상 저장소(workspace/)에 실행할 때만 본다.
-GIT_COMMIT_COMMAND = re.compile(r"\bgit\b[^\n|;&]*\scommit\b")
-GIT_STATE_COMMAND = re.compile(r"\bgit\b[^\n|;&]*\s(?:commit|push)\b|\bgh\s+pr\s+create\b")
+# 명령이 시작하는 자리: 맨 앞, 줄의 처음, ; & | ( 뒤, 따옴표나 $( 의 바로 안.
+# 파일 내용이나 문장 속의 "git … commit"은 명령으로 보지 않는다.
+COMMAND_START = r"(?:^|[;&|(\n'\"`])\s*"
+GIT_COMMIT_COMMAND = re.compile(COMMAND_START + r"git\b[^\n|;&]*\scommit\b")
+GIT_STATE_COMMAND = re.compile(COMMAND_START + r"(?:git\b[^\n|;&]*\s(?:commit|push)\b|gh\s+pr\s+create\b)")
+# heredoc(<<EOF … EOF)의 본문. 명령이 아니라 파일에 쓰는 글이다.
+HEREDOC_BODY = re.compile(r"(<<-?\s*(['\"]?)(\w+)\2[^\n]*\n).*?^[ \t]*\3[ \t]*$", re.M | re.S)
 
 # Claude Code 훅 이벤트와 activity.log에 남기는 이름. PreToolUse(event: tool)는 main()에서 따로 처리한다.
 EVENT_NAMES = {
@@ -313,6 +318,11 @@ def targets_workspace(command):
     return "workspace/" in command
 
 
+def without_heredoc_bodies(command):
+    """heredoc의 본문을 뺀 명령. 본문에 쓴 글이 git 명령으로 읽히지 않게 한다."""
+    return HEREDOC_BODY.sub(r"\1", command)
+
+
 def check_tool_use(folder, data, tool, tool_input):
     """도구를 실행하기 직전의 기록. 막아야 하면 그 이유, 아니면 None."""
     if tool in AGENT_TOOLS and tool_input.get("subagent_type") in cycle_state.AGENT_TASKS:
@@ -321,7 +331,7 @@ def check_tool_use(folder, data, tool, tool_input):
         except cycle_state.CycleError as error:
             return str(error)
     if tool == "Bash":
-        command = tool_input.get("command", "")
+        command = without_heredoc_bodies(tool_input.get("command", ""))
         if GIT_COMMIT_COMMAND.search(command) and targets_workspace(command) and not cycle_state.is_commit_allowed(folder):
             return f"결과물을 승인하기 전에는 대상 저장소에 커밋하지 않습니다. 승인했으면 `./cycle approve {folder.name}`를 먼저 실행합니다."
     return None
@@ -333,7 +343,7 @@ def record_tool_result(folder, data, tool, tool_input):
         response = data.get("tool_response") if isinstance(data.get("tool_response"), dict) else {}
         return cycle_state.finish_agent(folder, tool_input["subagent_type"], response.get("status") == "completed")
     if tool == "Bash":
-        command = tool_input.get("command", "")
+        command = without_heredoc_bodies(tool_input.get("command", ""))
         if GIT_STATE_COMMAND.search(command) and targets_workspace(command):
             response = data.get("tool_response") if isinstance(data.get("tool_response"), dict) else {}
             cycle_state.record_git_command(folder, command, response.get("stdout", ""))
