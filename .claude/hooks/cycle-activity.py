@@ -105,7 +105,7 @@ HERE_COMMAND = re.compile(r"^\s*(?:cd\s+\S+\s*&&\s*)?\./cycle\s+(?:start|resume)
 FOLDER_NAME_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{4}_(.+)$")
 
 # 사람이 입력한 것이 아닌데 UserPromptSubmit으로 들어오는 메시지의 시작 부분.
-# 서브에이전트의 결과 보고, 백그라운드 작업 알림이 이렇게 들어온다. 이것으로는 연결을 풀지 않는다.
+# 서브에이전트의 결과 보고, 백그라운드 task 알림이 이렇게 들어온다. 이것으로는 연결을 풀지 않는다.
 SYSTEM_PROMPT_PREFIXES = ("<agent-message", "<task-notification")
 
 
