@@ -6,12 +6,25 @@
     에이전트 시작과 끝)을 남긴다. ./cycle status는 이 기록을 읽어 보여 준다. 사이클이 중지되면 그 세션의 도구
     실행을 막아 멈추게 한다. 사이클을 진행하지 않는 세션에서는 아무것도 하지 않는다.
 
+    사이클의 상태(record.md의 현재 위치와 이력)도 여기서 기록한다. 개발자(LLM)는 record.md를 쓰지 않는다.
+    상태를 바꾸는 규칙은 같은 폴더의 cycle_state.py에 있다. 훅이 하는 일은 아래와 같다.
+    - 개발자가 설계 에이전트나 실행 에이전트를 부르기 직전: 맡길 일의 작업, 단계, 회차, 버전을 정해 기록한다.
+      같은 일을 다시 맡기면 피드백으로 세고 지시문을 피드백 파일로 남긴다. 설계 작업의 피드백 상한을 넘으면 막고 되돌리라고 알린다.
+    - 에이전트가 시작할 때: 읽을 파일과 쓸 파일의 경로를 에이전트에게 넣어 준다. 개발자는 지시문에 경로를 쓰지 않는다.
+    - 에이전트가 돌아온 직후: 상태를 검토 대기로 바꾼다. 구현이면 결과물 패치를 저장하고 검사 명령을 실행해
+      그 결과와 다음 할 일을 개발자에게 넘긴다.
+    - 개발자가 턴을 마칠 때: 검토할 산출물이 있으면 사람을 기다린다고 적는다.
+    - 사람이 메시지를 입력할 때: 다음 피드백과 승인을 사람의 것으로 센다.
+    - 개발자가 대상 저장소에 git commit, git push, gh pr create를 실행한 직후: git 상태를 보고 이력에 남긴다.
+      결과물을 승인하기 전의 커밋은 막는다.
+    - 세션이 열릴 때와 --here로 사이클을 맡을 때: 지금 위치와 다음 할 일을 개발자에게 알린다.
+
 언제 실행되나
     .claude/settings.json에 등록되어 있어, Claude Code가 아래 때마다 이 스크립트를 실행한다.
     - 세션이 열릴 때(SessionStart), 닫힐 때(SessionEnd): 세션의 시작과 끝을 기록한다.
     - 사람이 메시지를 입력할 때(UserPromptSubmit): 아래 "경우 2"의 연결을 풀고, 턴의 시작을 기록한다.
     - 도구를 실행하기 직전(PreToolUse): 사이클이 중지되었으면 막고, 아니면 도구 호출을 기록한다.
-    - Bash 명령을 실행한 직후(PostToolUse): 아래 "경우 2"의 연결을 만든다.
+    - Bash와 Agent 도구를 실행한 직후(PostToolUse): 아래 "경우 2"의 연결을 만들고, git 명령과 에이전트의 결과를 기록한다.
     - 서브에이전트가 시작하고 끝날 때(SubagentStart, SubagentStop): 실행 중인 에이전트를 기록한다.
     - 개발자가 답을 마쳤을 때(Stop), API 오류로 턴이 끝났을 때(StopFailure): 턴의 끝을 기록한다.
     - 사람을 기다린다는 알림이 뜰 때(Notification): 권한 확인이나 입력을 기다린다고 기록한다.
@@ -62,6 +75,8 @@ import re
 import sys
 from pathlib import Path
 
+import cycle_state
+
 # activity.log에 남기는 도구 호출 요약(명령, 파일 경로)과 도구 설명, 보고의 최대 길이
 TARGET_MAX_LENGTH = 100
 DESCRIPTION_MAX_LENGTH = 100
@@ -79,7 +94,14 @@ ROTATED_LOG_COUNT = 3
 # 이것까지 막으면 서브에이전트가 끝나지 못하고 같은 시도를 되풀이한다.
 ALWAYS_ALLOWED_TOOLS = ("SubagentHandback",)
 
-FINISHED_STATES = ("완료", "중지")
+FINISHED_STATES = cycle_state.FINISHED_STATES
+
+# 서브에이전트를 부르는 도구. Claude Code 버전에 따라 이름이 다르다.
+AGENT_TOOLS = ("Agent", "Task")
+
+# 상태를 기록하는 git 명령. 대상 저장소(workspace/)에 실행할 때만 본다.
+GIT_COMMIT_COMMAND = re.compile(r"\bgit\b[^\n|;&]*\scommit\b")
+GIT_STATE_COMMAND = re.compile(r"\bgit\b[^\n|;&]*\s(?:commit|push)\b|\bgh\s+pr\s+create\b")
 
 # Claude Code 훅 이벤트와 activity.log에 남기는 이름. PreToolUse(event: tool)는 main()에서 따로 처리한다.
 EVENT_NAMES = {
@@ -142,7 +164,7 @@ def one_line(text, max_length):
     return joined[:max_length] or None
 
 
-def cycle_state(folder):
+def read_cycle_state(folder):
     record = folder / "record.md"
     if not record.exists():
         return None
@@ -246,14 +268,19 @@ def find_cycle_folder(cycles, given):
 
 
 def bind_if_here_command(cycles, data):
-    """방금 실행한 Bash 명령이 --here 명령이면, 이 세션의 ID를 그 사이클의 session 파일에 적는다("경우 2"의 연결)."""
+    """방금 실행한 Bash 명령이 --here 명령이면, 이 세션의 ID를 그 사이클의 session 파일에 적는다("경우 2"의 연결).
+
+    반환값: 연결한 사이클 폴더. 연결하지 않았으면 None.
+    """
     command = (data.get("tool_input") or {}).get("command", "")
     match = HERE_COMMAND.match(command.split("\n", 1)[0])
     if not match:
-        return
+        return None
     folder = find_cycle_folder(cycles, match.group(1))
-    if folder is not None and cycle_state(folder) not in FINISHED_STATES:
+    if folder is not None and read_cycle_state(folder) not in FINISHED_STATES:
         (folder / "session").write_text(data["session_id"] + "\n")
+        return folder
+    return None
 
 
 def release_finished(cycles, data):
@@ -261,8 +288,53 @@ def release_finished(cycles, data):
     if cycle_name_from_env(cycles.parent) or str(data.get("prompt", "")).startswith(SYSTEM_PROMPT_PREFIXES):
         return
     for folder in bound_cycles(cycles, data.get("session_id")):
-        if cycle_state(folder) in FINISHED_STATES:
+        if read_cycle_state(folder) in FINISHED_STATES:
             (folder / "session").unlink()
+
+
+def is_human_prompt(data):
+    return not str(data.get("prompt", "")).startswith(SYSTEM_PROMPT_PREFIXES)
+
+
+def emit(event, **fields):
+    """훅의 결과를 Claude Code에 돌려준다. additionalContext는 모델이 읽는다."""
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": event, **fields}}, ensure_ascii=False))
+
+
+def deny(reason):
+    """도구 호출을 막는다. 모델은 reason을 읽는다."""
+    emit("PreToolUse", permissionDecision="deny", permissionDecisionReason=reason)
+
+
+def targets_workspace(command):
+    return "workspace/" in command
+
+
+def check_tool_use(folder, data, tool, tool_input):
+    """도구를 실행하기 직전의 상태 기록. 막아야 하면 그 이유, 아니면 None."""
+    if tool in AGENT_TOOLS and tool_input.get("subagent_type") in cycle_state.AGENT_TASKS:
+        try:
+            cycle_state.start_agent(folder, tool_input["subagent_type"], tool_input.get("prompt", ""))
+        except cycle_state.CycleError as error:
+            return str(error)
+    if tool == "Bash":
+        command = tool_input.get("command", "")
+        if GIT_COMMIT_COMMAND.search(command) and targets_workspace(command) and not cycle_state.is_commit_allowed(folder):
+            return f"결과물을 승인하기 전에는 대상 저장소에 커밋하지 않습니다. 승인했으면 `./cycle approve {folder.name}`를 먼저 실행합니다."
+    return None
+
+
+def record_tool_result(folder, data, tool, tool_input):
+    """도구를 실행한 직후의 상태 기록. 개발자에게 넘길 글이 있으면 돌려준다."""
+    if tool in AGENT_TOOLS and tool_input.get("subagent_type") in cycle_state.AGENT_TASKS:
+        response = data.get("tool_response") if isinstance(data.get("tool_response"), dict) else {}
+        return cycle_state.finish_agent(folder, tool_input["subagent_type"], response.get("status") == "completed")
+    if tool == "Bash":
+        command = tool_input.get("command", "")
+        if GIT_STATE_COMMAND.search(command) and targets_workspace(command):
+            response = data.get("tool_response") if isinstance(data.get("tool_response"), dict) else {}
+            cycle_state.record_git_command(folder, command, response.get("stdout", ""))
+    return None
 
 
 def main():
@@ -271,37 +343,58 @@ def main():
     data = json.load(sys.stdin)
     event = data.get("hook_event_name")
     tool = data.get("tool_name", "")
+    tool_input = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
 
     if event == "UserPromptSubmit":
         release_finished(cycles, data)
-    elif event == "PostToolUse":
-        if tool == "Bash":
-            bind_if_here_command(cycles, data)
-        return 0
+    elif event == "PostToolUse" and tool == "Bash":
+        bound = bind_if_here_command(cycles, data)
+        if bound is not None:
+            emit("PostToolUse", additionalContext=cycle_state.describe_next_step(bound))
+            return 0
 
     folder = current_cycle(cycles, data.get("session_id"))
     if folder is None:
         return 0
 
     if event == "PreToolUse":
-        if tool not in ALWAYS_ALLOWED_TOOLS and cycle_state(folder) == "중지":
+        if tool not in ALWAYS_ALLOWED_TOOLS and read_cycle_state(folder) == "중지":
             log(folder, data, event="blocked", tool=tool)
             print(
                 f"사이클 {folder.name}은 사람이 중지했습니다. 도구를 더 실행하지 말고, 하던 일을 멈추고 끝내세요.",
                 file=sys.stderr,
             )
             return 2
-        tool_input = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
         if tool == HANDBACK_TOOL:
             log(folder, data, event="report", report=one_line(tool_input.get("message"), REPORT_MAX_LENGTH))
+            return 0
+        reason = check_tool_use(folder, data, tool, tool_input)
+        if reason is not None:
+            log(folder, data, event="blocked", tool=tool)
+            deny(reason)
             return 0
         target = summarize(tool, tool_input, harness)
         description = one_line(tool_input.get("description"), DESCRIPTION_MAX_LENGTH)
         log(folder, data, event="tool", tool=tool, target=target[:TARGET_MAX_LENGTH], description=description)
-    elif event in EVENT_NAMES:
+        return 0
+    if event == "PostToolUse":
+        context = record_tool_result(folder, data, tool, tool_input)
+        if context:
+            emit("PostToolUse", additionalContext=context)
+        return 0
+
+    if event in EVENT_NAMES:
         detail = next((data[field] for field in DETAIL_FIELDS if data.get(field)), None)
         report = one_line(data.get("last_assistant_message"), REPORT_MAX_LENGTH)
         log(folder, data, event=EVENT_NAMES[event], detail=detail, report=report)
+    if event == "UserPromptSubmit" and is_human_prompt(data):
+        cycle_state.receive_human_prompt(folder)
+    elif event == "Stop":
+        cycle_state.end_turn(folder)
+    elif event == "SessionStart":
+        emit("SessionStart", additionalContext=cycle_state.describe_next_step(folder))
+    elif event == "SubagentStart" and data.get("agent_type") in cycle_state.AGENT_TASKS:
+        emit("SubagentStart", additionalContext=cycle_state.agent_context(folder, data["agent_type"]))
     return 0
 
 

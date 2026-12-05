@@ -20,6 +20,10 @@ from pathlib import Path
 
 HARNESS = Path(__file__).resolve().parent
 CYCLES = HARNESS / "cycles"
+
+# 사이클의 상태를 바꾸는 규칙. 훅과 같은 모듈을 쓴다.
+sys.path.insert(0, str(HARNESS / ".claude" / "hooks"))
+import cycle_state  # noqa: E402
 CONFIG_FILE = HARNESS / "harness.local.json"
 
 NAME_PATTERN = re.compile(r"^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$")
@@ -180,9 +184,6 @@ def read_position(text):
     return position
 
 
-def set_state(text, state):
-    return re.sub(r"(## 현재 위치\n- .*상태: )[^\n]*", lambda m: m.group(1) + state, text, count=1)
-
 
 def append_history(text, task, version, action, actor, content):
     now = datetime.datetime.now().strftime("%m-%d %H:%M")
@@ -340,31 +341,31 @@ def read_feedback_counts(position):
 
 
 def describe_progress(position, history):
-    """사이클의 상태와 세부. {"phase", "detail", "reached_phase", "is_iterating"}.
+    """사이클의 상태와 세부. {"phase", "detail", "reached_phase", "is_feedback_limited"}.
 
-    모르는 값은 "-"이고, reached_phase는 None이다. is_iterating은 산출물을 피드백으로 고쳐 가는 중이라 피드백 한도를
-    보여 줄 때다. 끝났거나, 마무리 중이거나, 되돌림 결정을 기다리면 아니다.
+    모르는 값은 "-"이고, reached_phase는 None이다. is_feedback_limited는 설계안을 피드백으로 고쳐 가는 중이라
+    피드백 상한을 보여 줄 때다. 실행 작업에는 상한이 없고, 끝났거나 되돌림 결정을 기다리면 끝난 이야기다.
     """
     state = position.get("상태", "-")
     if state == "완료":
-        return {"phase": PHASE_DONE, "detail": describe_outcome(history), "reached_phase": PHASE_DONE, "is_iterating": False}
+        return {"phase": PHASE_DONE, "detail": describe_outcome(history), "reached_phase": PHASE_DONE, "is_feedback_limited": False}
     last_row = find_last_work_row(history)
     reached_phase = find_reached_phase(position, last_row)
     if reached_phase is None:
-        return {"phase": "-", "detail": "-", "reached_phase": None, "is_iterating": False}
+        return {"phase": "-", "detail": "-", "reached_phase": None, "is_feedback_limited": False}
     segments = build_place_segments(position, reached_phase, last_row)
     if state == "중지":
         return {
             "phase": PHASE_STOPPED,
             "detail": SEGMENT_SEPARATOR.join(segments + [NOW_STOPPED]),
             "reached_phase": reached_phase,
-            "is_iterating": False,
+            "is_feedback_limited": False,
         }
     return {
         "phase": reached_phase,
         "detail": SEGMENT_SEPARATOR.join(segments + [describe_now(position, last_row)]),
         "reached_phase": reached_phase,
-        "is_iterating": not is_backtrack_pending(last_row) and not is_wrapping_up(position, last_row),
+        "is_feedback_limited": position.get("작업") == "설계" and not is_backtrack_pending(last_row),
     }
 
 
@@ -513,11 +514,11 @@ def paint_phase(phase):
 
 
 def paint_detail(progress, position):
-    """세부. 사람을 기다리면 노랑. 피드백이 한도까지 1번 남으면 노랑 ⚠, 다 쓰면 빨강 ⚠를 붙인다."""
+    """세부. 사람을 기다리면 노랑. 피드백이 상한까지 1번 남으면 노랑 ⚠, 다 쓰면 빨강 ⚠를 붙인다."""
     detail = progress["detail"]
     is_waiting_for_human = detail.rsplit(SEGMENT_SEPARATOR, 1)[-1].startswith("사람")
     text = paint(detail, "yellow") if is_waiting_for_human else detail
-    if not progress["is_iterating"]:
+    if not progress["is_feedback_limited"]:
         return text
     highest_count = max(read_feedback_counts(position).values(), default=0)
     if highest_count >= FEEDBACK_LIMIT:
@@ -654,7 +655,7 @@ def detail_lines(name):
     entries = read_activity(name)
     now = datetime.datetime.now()
     session, last = session_state(entries)
-    label_width = display_width("수정 한도")
+    label_width = display_width("피드백 상한")
 
     def field(label, value):
         return "  " + paint(pad_left(label, label_width), "dim") + "  " + value
@@ -668,8 +669,8 @@ def detail_lines(name):
         field("세부", paint_detail(progress, position)),
     ]
     feedback_left = describe_feedback_left(position)
-    if feedback_left and progress["is_iterating"]:
-        lines.append(field("수정 한도", feedback_left))
+    if feedback_left and progress["is_feedback_limited"]:
+        lines.append(field("피드백 상한", feedback_left))
     lines += [
         field("세션", paint_session(session) + describe_session_evidence(last)),
         field("대상", f"{options.get('대상 저장소', UNSET)} ({options.get('브랜치', UNSET)})"),
@@ -875,9 +876,7 @@ def command_stop(args):
         return
 
     stopped_at = describe_place(position, read_history(text))
-    text = set_state(text, "중지")
-    text = append_history(text, position.get("작업", "-"), position.get("버전", "-"), "중지", "사람", f"{stopped_at}에서 중지")
-    record_path(name).write_text(text)
+    cycle_state.stop(CYCLES / name, f"{stopped_at}에서 중지")
     print("사이클을 중지했습니다. 실행 중인 Claude Code 세션은 다음 도구를 실행하려는 순간 멈춥니다.")
 
     repo = HARNESS / options.get("대상 저장소", UNSET)
@@ -910,6 +909,45 @@ def command_stop(args):
     text = append_history(record_path(name).read_text(), "-", "-", "중지", "사람", decision)
     record_path(name).write_text(text)
     print(decision + ". 변경은 stopped.patch에 남아 있습니다.")
+
+
+def run_cycle_step(name, step, *arguments, **options):
+    """cycle_state의 명령 하나를 사이클 폴더에 실행하고, 돌려준 줄들을 출력한다. 할 수 없는 일이면 이유를 출력하고 끝낸다."""
+    folder = CYCLES / resolve_cycle(name)
+    try:
+        lines = step(folder, *arguments, **options)
+    except cycle_state.CycleError as error:
+        sys.exit(str(error))
+    for line in lines:
+        print(line)
+
+
+def command_prepare(args):
+    requirement = Path(args.req_file).read_text() if args.req_file else args.req
+    run_cycle_step(
+        args.name, cycle_state.prepare,
+        repo=args.repo, branch=args.branch, requirement=requirement, check=args.check, clone_url=args.clone,
+    )
+
+
+def command_approve(args):
+    run_cycle_step(args.name, cycle_state.approve)
+
+
+def command_backtrack(args):
+    run_cycle_step(args.name, cycle_state.backtrack)
+
+
+def command_pr(args):
+    run_cycle_step(args.name, cycle_state.create_pr, title=args.title)
+
+
+def command_finish(args):
+    run_cycle_step(args.name, cycle_state.finish, force=args.force)
+
+
+def command_next(args):
+    print(cycle_state.describe_next_step(CYCLES / resolve_cycle(args.name)))
 
 
 def print_here_notice(name):
@@ -963,6 +1001,40 @@ def main():
     resume.add_argument("name", help="사이클 폴더 이름(2026-12-03-0527_coupon) 또는 이름(coupon). 이름이면 그 이름의 가장 최근 사이클")
     resume.add_argument("--here", action="store_true", help="새 세션을 열지 않고, 이 명령을 실행한 Claude Code 세션이 사이클을 맡는다")
     resume.set_defaults(handler=command_resume)
+
+    cycle_help = "사이클 폴더 이름 또는 이름. 이름이면 그 이름의 가장 최근 사이클"
+
+    prepare = commands.add_parser("prepare", help="요구사항, 대상 저장소, 브랜치, 검사 명령을 정하고 시작 커밋을 적는다")
+    prepare.add_argument("name", help=cycle_help)
+    prepare.add_argument("--repo", help="workspace/ 안의 대상 저장소 이름")
+    prepare.add_argument("--clone", metavar="주소", help="대상 저장소가 workspace/에 없을 때 clone할 주소")
+    prepare.add_argument("--branch", help="일할 브랜치. 없으면 지금 커밋에서 만든다")
+    prepare.add_argument("--req", help="사람이 확인한 요구사항")
+    prepare.add_argument("--req-file", help="요구사항을 읽을 파일")
+    prepare.add_argument("--check", help="검사 명령. 없으면 확정 설계의 \"검사 명령\" 절을 쓴다")
+    prepare.set_defaults(handler=command_prepare)
+
+    approve = commands.add_parser("approve", help="지금 버전을 승인한다. 설계안이면 확정 설계로 복사한다")
+    approve.add_argument("name", help=cycle_help)
+    approve.set_defaults(handler=command_approve)
+
+    backtrack = commands.add_parser("backtrack", help="반복을 멈추고 되돌림 보고서 초안을 만든다")
+    backtrack.add_argument("name", help=cycle_help)
+    backtrack.set_defaults(handler=command_backtrack)
+
+    pr = commands.add_parser("pr", help="확정 설계와 검사 결과로 PR을 만들고 사이클을 마친다")
+    pr.add_argument("name", help=cycle_help)
+    pr.add_argument("--title", help="PR 제목. 없으면 마지막 커밋의 요약")
+    pr.set_defaults(handler=command_pr)
+
+    finish = commands.add_parser("finish", help="사이클을 마친다. 결과는 이력과 대상 저장소로 정한다")
+    finish.add_argument("name", help=cycle_help)
+    finish.add_argument("--force", action="store_true", help="결과물 승인이나 커밋 없이 마친다")
+    finish.set_defaults(handler=command_finish)
+
+    next_step = commands.add_parser("next", help="지금 위치에서 개발자가 할 일을 보인다")
+    next_step.add_argument("name", help=cycle_help)
+    next_step.set_defaults(handler=command_next)
 
     args = parser.parse_args()
     args.handler(args)

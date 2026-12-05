@@ -6,7 +6,9 @@
       "Bash(git reset --hard*)",
       "Bash(git -C * reset --hard*)",
       "Bash(git clean -f*)",
-      "Bash(git -C * clean -f*)"
+      "Bash(git -C * clean -f*)",
+      "Bash(gh pr create*)",
+      "Bash(./cycle pr*)"
     ],
     "deny": [
       "Read(**/.env)",
@@ -48,11 +50,12 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Bash",
+        "matcher": "Bash|Agent|Task",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/cycle-activity.py\""
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/cycle-activity.py\"",
+            "timeout": 1500
           }
         ]
       }
